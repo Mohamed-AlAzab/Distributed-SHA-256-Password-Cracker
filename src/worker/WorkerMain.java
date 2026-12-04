@@ -40,7 +40,7 @@ public final class WorkerMain {
     // Manual input — edit these values before running the worker.
     // (Same "just edit the value" approach used for the Coordinator.)
     // ------------------------------------------------------------------
-    private static final String COORDINATOR_HOST = "127.0.0.1"; // change to the Coordinator's IP/hostname
+    private static final String COORDINATOR_HOST = "192.168.0.176 "; // change to the Coordinator's IP/hostname
     private static final int COORDINATOR_PORT = 9000;           // must match the Coordinator's --port
 
     public static void main(String[] args) {

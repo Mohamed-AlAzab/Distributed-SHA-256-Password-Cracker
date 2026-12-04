@@ -60,12 +60,16 @@ public final class Configuration {
      * @throws IllegalArgumentException with a clear message on any invalid input.
      */
     public static Configuration fromConsole(BufferedReader in, PrintStream out) {
-        String target = "ed968e840d10d2d313a870bc131a4e2c311d7ad09bdf32b3418147221f51a6e2";
-        String charset = "abcdefghijklmnopqrstuvwxyz0123456789";
-        int length    = 5;
-        int port      = 9000;
-        int chunkSec  = 10;
-        long leaseMs  = 30_000L;
+        String target = "fd5f56b40a79a385708428e7b32ab996a681080a166a2206e750eb4819186145";
+        while (target.isEmpty()) {
+            target = prompt(out, in, "SHA-256 target (64 hex chars)", "");
+            if (target.isEmpty()) out.println("  -> target is required, please enter a 64-hex SHA-256 digest");
+        }
+        String charset =  "abcdefghijklmnopqrstuvwxyz0123456789";
+        int length     = 5;
+        int port       = 9000;
+        int chunkSec   = 10;
+        long leaseMs   = 30_000L;
         return create(target, charset, length, port, chunkSec, leaseMs);
     }
 
@@ -99,7 +103,7 @@ public final class Configuration {
     // ------------------------------------------------------------------
 
     private static String prompt(PrintStream out, BufferedReader in,
-                                 String label, String def, boolean required) {
+                                 String label, String def) {
         out.printf("%s [%s]: ", label, def.isEmpty() ? "-" : def);
         out.flush();
         String value;
@@ -108,9 +112,13 @@ public final class Configuration {
         } catch (IOException e) {
             throw new IllegalArgumentException("Failed to read input for " + label, e);
         }
-        if (value == null || value.trim().isEmpty()) {
-            return def; // Enter pressed (or end of stream): accept the default
+        if (value == null) {
+            if (def.isEmpty()) {
+                throw new IllegalArgumentException("No input available for required value: " + label);
+            }
+            return def; // end of stream: accept the default
         }
+        if (value.trim().isEmpty()) return def; // Enter pressed: accept the default
         return value.trim();
     }
 
