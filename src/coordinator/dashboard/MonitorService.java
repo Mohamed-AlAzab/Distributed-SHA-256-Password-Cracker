@@ -16,37 +16,24 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * The Coordinator's authoritative monitoring source for the dashboard.
- *
- * Runs a 1-second tick that READS the existing core state (WorkerRegistry,
- * ChunkManager, CoordinatorState) and derives everything the UI shows:
- *
- *  - per-worker health from lastHeartbeatMs (same 1 s heartbeat cadence the
- *    core protocol already enforces),
- *  - per-worker + aggregate hashrate from each worker's own measuredRate
- *    (reported over HEARTBEAT / CHUNK_REQUEST — never fabricated),
- *  - keyspace progress from the UNION (sweep) of ChunkManager's completed
- *    ranges, so a range completed twice (original + reassignment retry) is
- *    counted exactly once,
- *  - a recent-disconnected list, detected by diffing the registry each tick
- *    (the core registry removes dead workers, so we keep our own copy of
- *    their last known data — zero changes to the core classes).
- *
- * Rate history: one sample per second, kept for 300 s (5 min) aggregate and
- * per worker, for the UI charts.
+ * Ticks once a second and reads the coordinator's state (registry, chunks,
+ * run state) to build the snapshot the dashboard shows: worker health,
+ * hashrates, progress, and who disconnected recently. It only reads —
+ * never changes the core state. Keeps 5 minutes of hashrate history for
+ * the charts.
  */
 public final class MonitorService {
 
     public static final long PUBLISH_INTERVAL_MS = 1_000;
-    /** Heartbeat older than this => worker shown as "unhealthy" (core force-closes at 10 s). */
+    /** Heartbeat older than this => shown as "unhealthy" (the core closes at 10 s). */
     public static final long UNHEALTHY_AFTER_MS = 5_000;
     static final int HISTORY_SECONDS = 300;
     static final int DISCONNECT_LOG_SIZE = 20;
 
-    /** {t, v} sample used by both ring buffers. */
+    /** One hashrate sample for a point in time. */
     public record Sample(long t, long v) {}
 
-    /** Last known data for a worker (kept after removal for the disconnect log). */
+    /** What we know about one worker; kept briefly after it leaves. */
     public static final class WRecord {
         public String id;
         public String hostname;
@@ -57,7 +44,7 @@ public final class MonitorService {
         public ArrayDeque<Sample> rateHistory = new ArrayDeque<>();
     }
 
-    /** A worker that left the registry (seen on tick N, gone on tick N+1). */
+    /** A worker we no longer have — for the disconnect log. */
     public static final class Disconnected {
         public String id;
         public String hostname;
@@ -71,8 +58,7 @@ public final class MonitorService {
     private final WorkerRegistry registry;
     private final ChunkManager chunks;
     private final CoordinatorState state;
-    /** The SHA-256 target digest (hex) — shown on the dashboard so the found
-     *  password can be verified in the browser (sha256(found) == target). */
+    /** The target digest, shown so the browser can verify the found password. */
     private final String targetHex;
 
     private final Map<String, WRecord> records = new ConcurrentHashMap<>();
@@ -104,16 +90,12 @@ public final class MonitorService {
         timer.shutdownNow();
     }
 
-    // ------------------------------------------------------------------
-    // Tick: sample, detect joins/leaves
-    // ------------------------------------------------------------------
-
     private void tick() {
         if (!running) return;
         try {
             long now = System.currentTimeMillis();
 
-            // Refresh per-worker records; record new joins.
+            // Refresh each worker's record; pick up newcomers.
             for (WorkerInfo info : registry.all()) {
                 WRecord r = records.computeIfAbsent(info.workerId, id -> {
                     totalEverConnected++;
@@ -126,7 +108,7 @@ public final class MonitorService {
                 r.measuredRate = info.measuredRate;
             }
 
-            // Detect leaves (forced close / BYE / crash).
+            // Anyone gone from the registry since last tick left — log them.
             synchronized (records) {
                 for (String id : new ArrayList<>(records.keySet())) {
                     if (registry.get(id) == null) {
@@ -135,7 +117,7 @@ public final class MonitorService {
                     }
                 }
 
-                // Rate history: one sample per tick, capped at HISTORY_SECONDS.
+                // One hashrate sample per tick, for the charts.
                 long aggregate = 0;
                 for (WRecord r : records.values()) {
                     pushSample(r.rateHistory, now, r.measuredRate);
@@ -179,18 +161,14 @@ public final class MonitorService {
         System.out.println("[dashboard] worker disconnected: " + r.id + " (" + r.hostname + "@" + r.ip + ")");
     }
 
-    // ------------------------------------------------------------------
-    // Snapshot (JSON) — the single source of truth served to UI clients
-    // ------------------------------------------------------------------
-
-    /** Builds a fresh immutable JSON snapshot. Called by the HTTP/WS server. */
+    /** Builds the JSON snapshot the dashboard clients show. */
     public String snapshot() {
         long now = System.currentTimeMillis();
         long aggregateHs = 0;
         long totalCores = 0;
         int unhealthy = 0;
 
-        // workers[] — element objects, flat rateHistory as [t, v, t, v, ...]
+        // The workers list; rateHistory is a flat [t, v, t, v, ...] array.
         Json workers = Json.begin().beginArray();
         synchronized (records) {
             List<WRecord> list = new ArrayList<>(records.values());
@@ -198,7 +176,8 @@ public final class MonitorService {
             for (WRecord r : list) {
                 boolean healthy = (now - r.lastHeartbeatMs) <= UNHEALTHY_AFTER_MS;
                 if (!healthy) unhealthy++;
-                aggregateHs += healthy ? r.measuredRate : 0;  // unresponsive workers contribute nothing
+                // Unresponsive workers count as 0 in the aggregate.
+                aggregateHs += healthy ? r.measuredRate : 0;
                 totalCores += r.cores;
                 workers.beginObject()
                         .str("id", r.id)
@@ -207,20 +186,20 @@ public final class MonitorService {
                         .str("deviceType", r.id)
                         .num("cores", r.cores)
                         .num("hashrate", healthy ? r.measuredRate : 0)
-                        .str("status", "online")              // in-registry == online
+                        .str("status", "online")
                         .str("health", healthy ? "healthy" : "unhealthy")
                         .num("lastHeartbeatMs", r.lastHeartbeatMs)
                         .num("currentChunkId", currentChunk(r.id))
                         .num("hashesDoneTotal", hashesDone(r.id))
                         .member("rateHistory").beginArray();
                 for (Sample s : r.rateHistory) workers.elNum(s.t).elNum(s.v);
-                workers.end(); // rateHistory
-                workers.end(); // worker object
+                workers.end();
+                workers.end();
             }
         }
-        workers.end(); // workers array
+        workers.end();
 
-        // disconnected[] — most recent first
+        // Recently disconnected workers, newest first.
         Json dis = Json.begin().beginArray();
         synchronized (disconnected) {
             for (Disconnected d : disconnected) {
@@ -237,14 +216,14 @@ public final class MonitorService {
         }
         dis.end();
 
-        // aggregateHistory — [t, v, t, v, ...]
+        // The total hashrate over time, [t, v, t, v, ...].
         Json aggHist = Json.begin().beginArray();
         synchronized (records) {
             for (Sample s : aggregateHistory) aggHist.elNum(s.t).elNum(s.v);
         }
         aggHist.end();
 
-        long completedSpace = unionCompletedSpace();
+        long completedSpace = chunks.completedSpace();
         long totalSpace = chunks.totalSpace();
         String found = state.foundCandidate();
 
@@ -280,30 +259,4 @@ public final class MonitorService {
         return i != null ? i.hashesDoneTotal : 0;
     }
 
-    /**
-     * Exact completed candidates = size of the UNION of all COMPLETED chunk
-     * ranges (read from ChunkManager's immutable snapshot — zero core changes):
-     * sweep ascending, merge overlaps. A range finished twice (original +
-     * reassignment retry) therefore counts exactly once — no double-counted
-     * progress, per Bonus A.
-     */
-    public long unionCompletedSpace() {
-        long total = 0;
-        long curStart = -1, curEnd = -1;
-        List<long[]> ranges = new ArrayList<>();
-        for (ChunkManager.ChunkRecord r : chunks.snapshotChunks().values()) {
-            if (r.status == ChunkManager.ChunkStatus.COMPLETED && r.start < r.end) {
-                ranges.add(new long[]{r.start, r.end});
-            }
-        }
-        ranges.sort((a, b) -> Long.compare(a[0], b[0]));
-        for (long[] rg : ranges) {
-            long s = rg[0], en = rg[1];
-            if (curStart < 0) { curStart = s; curEnd = en; }
-            else if (s <= curEnd) { curEnd = Math.max(curEnd, en); }
-            else { total += curEnd - curStart; curStart = s; curEnd = en; }
-        }
-        if (curStart >= 0) total += curEnd - curStart;
-        return total;
-    }
 }

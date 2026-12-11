@@ -7,16 +7,14 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 
 /**
- * Length-prefixed binary framing over plain TCP, built only with the JDK.
+ * Length-prefixed binary framing over plain TCP, JDK only.
  *
- * Frame format: [4-byte big-endian payload length][1-byte MessageType][fields].
+ * Frame format: [4-byte big-endian payload length][1-byte message type][fields].
  *
- * The sender serializes the type and fields into a byte buffer, then writes
- * the length followed by the buffer and flushes once. The receiver reads the
- * length first, rejects an implausible value, allocates the buffer, and calls
- * readFully() for the exact number of bytes. Unknown message types or
- * malformed bodies are reported as IOException with a descriptive message,
- * never as a crash of the connection thread.
+ * The sender writes the length, the whole payload and one flush. The receiver
+ * reads the length, rejects implausible values, reads exactly that many bytes,
+ * and turns them back into a Message. Garbage on the wire becomes an
+ * IOException with a clear message, never a crashed thread.
  */
 public final class Protocol {
 
@@ -25,7 +23,7 @@ public final class Protocol {
 
     private Protocol() {}
 
-    /** Serialize a Message into a self-delimited frame and write it. */
+    /** Serialize a Message into one frame and write it. */
     public static void write(DataOutputStream out, Message msg) throws IOException {
         ByteArrayOutputStream body = new ByteArrayOutputStream(64);
         DataOutputStream bo = new DataOutputStream(body);
@@ -40,10 +38,10 @@ public final class Protocol {
     }
 
     /**
-     * Read one framed message.
+     * Read one frame from the stream.
      *
      * @throws IOException on EOF, truncated read, implausible length,
-     *                     unknown message type, or malformed fields.
+     *                     unknown type, or malformed fields.
      */
     public static Message read(DataInputStream in) throws IOException {
         int len = in.readInt();
@@ -62,7 +60,7 @@ public final class Protocol {
         return parse(type, di);
     }
 
-    /** Decode fields for a known type. Throws on any count/type mismatch. */
+    /** Fields for one known type; any count or type mismatch is an IOException. */
     private static Message parse(MessageType type, DataInputStream di) throws IOException {
         switch (type) {
             case REGISTER:
@@ -94,6 +92,7 @@ public final class Protocol {
         }
     }
 
+    /** Serialize the fields of one message type. */
     private static void writeFields(DataOutputStream bo, MessageType type, Object[] f) throws IOException {
         switch (type) {
             case REGISTER:
@@ -147,6 +146,7 @@ public final class Protocol {
         }
     }
 
+    /** readUTF with a shorter name, kept for the parse() calls above. */
     private static String readUtf(DataInputStream di) throws IOException {
         return di.readUTF();
     }

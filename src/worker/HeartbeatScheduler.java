@@ -1,5 +1,6 @@
 package worker;
 
+import common.Constants;
 import common.Message;
 
 import java.util.concurrent.Executors;
@@ -9,16 +10,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /**
- * Sends a HEARTBEAT to the Coordinator about every second on its OWN
- * single-thread ScheduledExecutorService — fully independent of the hashing
- * pool, so heartbeats keep arriving even while all cores are busy hashing
- * (implPlan: "this is what lets heartbeats survive 100% CPU usage").
+ * Sends a heartbeat about every second on its own timer thread. Running
+ * separately from the hashing pool means heartbeats keep coming even when
+ * every core is busy hashing.
  */
 public final class HeartbeatScheduler {
 
-    public static final long INTERVAL_MS = 1_000;
-
-    /** A heartbeat carries the worker's current measured rate. */
     private final LongSupplier rateSupplier;
     private final LongSupplier hashesSupplier;
     private final java.util.function.Supplier<Long> currentChunkSupplier;
@@ -46,9 +43,9 @@ public final class HeartbeatScheduler {
     }
 
     public void start() {
-        future = timer.scheduleAtFixedRate(this::tick, INTERVAL_MS, INTERVAL_MS,
-                TimeUnit.MILLISECONDS);
-        System.out.println("[heartbeat] scheduler started (interval=" + INTERVAL_MS + " ms)");
+        future = timer.scheduleAtFixedRate(this::tick, Constants.WORKER_HEARTBEAT_MS,
+                Constants.WORKER_HEARTBEAT_MS, TimeUnit.MILLISECONDS);
+        System.out.println("[heartbeat] scheduler started (interval=" + Constants.WORKER_HEARTBEAT_MS + " ms)");
     }
 
     private void tick() {

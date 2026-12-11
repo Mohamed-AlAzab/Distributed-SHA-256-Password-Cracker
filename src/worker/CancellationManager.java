@@ -5,10 +5,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Shared cancellation/result state for every HashTask in a Worker run.
- * Each HashTask polls cancelled() at its cancellation checkpoint and, when it
- * finds a match, races result.compareAndSet(null, candidate) — only the first
- * winner succeeds. The first winner sets cancelled() so sibling tasks exit.
+ * What all tasks in one chunk share: whether they should stop, the match
+ * (the first task to find it wins by CAS, and that cancels the rest), and
+ * the running total of hashes.
  */
 public final class CancellationManager {
 
@@ -25,12 +24,10 @@ public final class CancellationManager {
         return cancelled.get();
     }
 
-    /**
-     * Try to claim the found candidate. Returns true only for the first caller.
-     */
+    /** Claims the found candidate; true only for the first caller. */
     public boolean tryClaim(String candidate) {
         if (result.compareAndSet(null, candidate)) {
-            cancel(); // siblings stop at their next checkpoint
+            cancel();
             return true;
         }
         return false;

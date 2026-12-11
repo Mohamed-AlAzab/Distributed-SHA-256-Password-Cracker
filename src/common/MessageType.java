@@ -1,9 +1,6 @@
 package common;
 
-/**
- * All message types in the binary protocol. Written as the first byte of
- * every framed message.
- */
+/** All message types in the wire protocol (first byte of every frame). */
 public enum MessageType {
     REGISTER(1),
     REGISTER_ACK(2),

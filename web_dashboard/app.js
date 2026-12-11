@@ -1,10 +1,9 @@
-/* Dashboard client: REST initial state + WebSocket real-time updates with
- * reconnection backoff and polling fallback. Vanilla JS, no dependencies.
- * All values render from coordinator JSON — nothing is fabricated locally. */
+/* Dashboard client: polls GET /api/status once per second. All values
+ * come straight from the coordinator's JSON. */
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const wsUrl = "ws" + location.protocol.slice(4) + "://" + location.host + "/ws";
+const POLL_INTERVAL_MS = 1000;
 
 let selId = null;           // selected worker id in details panel
 let lastDataAt = 0;         // epoch ms of last successful data render
@@ -47,9 +46,8 @@ function esc(s) {
 }
 
 /* ---------- in-browser result verification ----------
- * Confirms sha256(found) === target digest. Uses crypto.subtle when available
- * (secure context: https or localhost); otherwise a pure-JS SHA-256 fallback
- * (validated against RFC 6234 test vectors). Runs once per found value. */
+ * Checks sha256(found) == target. Uses crypto.subtle when the browser offers
+ * it, otherwise the pure-JS SHA-256 below. */
 async function sha256Hex(text) {
   if (globalThis.crypto && crypto.subtle) {
     try {
@@ -346,12 +344,10 @@ function render(snap) {
   drawChart();
 }
 
-/* ---------- connection: WS primary, polling fallback ---------- */
+/* ---------- connection: poll /api/status every second ---------- */
 const pill = $("conn-pill");
-let ws = null;
 let pollTimer = null;
-let wsBackoff = 1000;
-let wsTimer = null;
+let lastErrorAt = 0;        // epoch ms of last failed poll (0 = none)
 
 function setPill(mode, msg) {
   pill.className = "pill pill-" + mode;
@@ -359,64 +355,36 @@ function setPill(mode, msg) {
 }
 
 function applyData(snap) {
+  lastErrorAt = 0;
+  setPill("live", "Live");
   render(snap);   // render detects freshness via snap !== lastSnap, then updates lastSnap
 }
 
-function fetchInitial() {
-  fetch("/api/status").then(r => r.status === 200 ? r.json() : Promise.reject())
+let fetching = false;      // never let overlapping polls queue up
+
+function poll() {
+  if (fetching) return;
+  fetching = true;
+  fetch("/api/status")
+    .then(r => r.status === 200 ? r.json() : Promise.reject())
     .then(applyData)
-    .catch(() => {});
+    .catch(() => {
+      if (!lastErrorAt) {
+        lastErrorAt = Date.now();
+        setPill("reconnect", "Reconnecting…");
+      } else {
+        const age = Math.round((Date.now() - lastErrorAt) / 1000);
+        setPill("stale", "Reconnecting… " + age + "s");
+      }
+    })
+    .finally(() => { fetching = false; });
 }
 
 function startPolling() {
   if (pollTimer) return;
-  pollTimer = setInterval(fetchInitial, 3000);
-  fetchInitial();
+  pollTimer = setInterval(poll, POLL_INTERVAL_MS);
+  poll();
 }
-
-function stopPolling() {
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-}
-
-function connectWs() {
-  try { ws = new WebSocket(wsUrl); } catch (e) { scheduleReconnect(); return; }
-  ws.onopen = () => {
-    wsBackoff = 1000;
-    wsTimer = null;
-    stopPolling();
-    setPill("live", "Live");
-    fetchInitial();
-  };
-  ws.onmessage = (ev) => {
-    try { applyData(JSON.parse(ev.data)); } catch (e) { console.error("bad ws payload", e); }
-  };
-  ws.onclose = () => { scheduleReconnect(); };
-  ws.onerror = () => { try { ws.close(); } catch (e) {} };
-}
-
-function scheduleReconnect() {
-  if (wsTimer) return;
-  setPill("reconnect", "Reconnecting… " + (wsBackoff / 1000).toFixed(0) + "s");
-  startPolling();                       // keep data fresh while WS is down
-  wsTimer = setTimeout(() => {
-    wsTimer = null;
-    connectWs();
-  }, wsBackoff);
-  wsBackoff = Math.min(30000, wsBackoff * 2); // exponential backoff, cap 30s
-}
-
-/* stale-data badge: data older than 5s is flagged clearly */
-setInterval(() => {
-  if (!lastDataAt) return;
-  const age = Date.now() - lastDataAt;
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    if (age > 5000) setPill("stale", "Stale (last update " + Math.round(age / 1000) + "s ago)");
-    else setPill("live", "Live");
-  } else if (age > 15000) {
-    setPill("stale", "Stale (last update " + Math.round(age / 1000) + "s ago)");
-  }
-}, 1000);
 
 window.addEventListener("resize", () => { if (lastSnap) { drawChart(); const w0 = allWorkers.find(x => x.id === selId); if (w0) drawMini(w0.id); } });
-connectWs();
-fetchInitial();
+startPolling();

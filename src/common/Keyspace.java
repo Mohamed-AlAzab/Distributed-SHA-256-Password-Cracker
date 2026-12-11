@@ -1,25 +1,17 @@
 package common;
 
 /**
- * Keyspace utilities: the search space is the integer interval [0, N^L) where
- * N is the charset size and L the password length. Candidates are mixed-radix
- * (base-N) representations of a index, with the first charset character = 0.
- *
- *   indexToString(0)                = "aaaaa"  (default charset, L=5)
- *   indexToString(N^L - 1)          = "99999"
- *   indexToString(index+1)          = odometerIncrement(indexToString(index))
- *
- * totalSpace() uses Math.multiplyExact() so a configuration whose space does
- * not fit in a long is rejected before any socket is opened.
+ * Helpers for the search space. The whole keyspace is the interval
+ * [0, N^L) where N is the charset size and L the password length: a
+ * candidate is just an index written in base N with the charset as
+ * digits, so "aaaaa" is index 0 and "99999" (with the default charset)
+ * is the last index.
  */
 public final class Keyspace {
 
     private Keyspace() {}
 
-    /**
-     * @return N^L, or throws ArithmeticException if the product overflows long.
-     * @throws IllegalArgumentException for null/empty charset or non-positive length.
-     */
+    /** N^L, or ArithmeticException if the product overflows a long. */
     public static long totalSpace(String charset, int length) {
         if (charset == null || charset.isEmpty()) {
             throw new IllegalArgumentException("Charset must not be null or empty");
@@ -30,7 +22,7 @@ public final class Keyspace {
         return powExact(charset.length(), length);
     }
 
-    /** N^length computed with multiplyExact at every step. */
+    /** N^length, multiplying with overflow checks at every step. */
     private static long powExact(long base, int exp) {
         long result = 1;
         for (int i = 0; i < exp; i++) {
@@ -39,7 +31,7 @@ public final class Keyspace {
         return result;
     }
 
-    /** Converts a global index to its candidate string using the charset as digits. */
+    /** Index -> candidate string, using the charset as digits. */
     public static String indexToString(long index, String charset, int length) {
         if (index < 0) throw new IllegalArgumentException("Negative index: " + index);
         long total = totalSpace(charset, length);
@@ -53,11 +45,7 @@ public final class Keyspace {
         return new String(out);
     }
 
-    /**
-     * Converts a candidate string back to its global index.
-     * @throws IllegalArgumentException if any character is not in the charset
-     *         or the length does not match.
-     */
+    /** Candidate string -> index, or an exception if it is not a valid candidate. */
     public static long stringToIndex(String candidate, String charset, int length) {
         if (candidate == null || candidate.length() != length) {
             throw new IllegalArgumentException("Candidate length must be " + length
@@ -77,12 +65,11 @@ public final class Keyspace {
     }
 
     /**
-     * Odometer-style increment: advance the last character and carry, O(1)
-     * amortized. Used by HashTask to generate candidates without re-deriving
-     * each index from scratch.
+     * Odometer-style next candidate: bump the last character and carry,
+     * O(1) amortized — much cheaper than re-deriving each index from scratch.
      *
-     * @return the next candidate, or null if {@code candidate} is the last
-     *         possible string in the keyspace (e.g. "99999").
+     * @return the next candidate, or null if this one is the last one
+     *         possible ("99999" with the default charset).
      */
     public static String odometerIncrement(String candidate, String charset) {
         char[] chars = candidate.toCharArray();
@@ -97,7 +84,7 @@ public final class Keyspace {
         return null;
     }
 
-    /** Validates a candidate: correct length and every character in the charset. */
+    /** Right length and every character in the charset. */
     public static boolean isValidCandidate(String candidate, String charset, int length) {
         if (candidate == null || candidate.length() != length) return false;
         for (int i = 0; i < length; i++) {
@@ -106,7 +93,7 @@ public final class Keyspace {
         return true;
     }
 
-    /** Parses a 64-hex-char SHA-256 digest. Throws on malformed input. */
+    /** 64-hex-char SHA-256 digest -> raw bytes. */
     public static byte[] hexToBytes(String hex) {
         if (hex == null || hex.length() != 64) {
             throw new IllegalArgumentException("SHA-256 hex digest must be 64 chars, was "

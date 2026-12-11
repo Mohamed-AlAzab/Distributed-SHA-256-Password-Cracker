@@ -1,8 +1,7 @@
 package coordinator;
 
-import common.Configuration;
+import common.Constants;
 import common.Message;
-import common.MessageType;
 import common.Protocol;
 
 import java.io.DataInputStream;
@@ -16,19 +15,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * One connection handler per worker.
- *
- *  - ONE receiver thread reads protocol messages and routes them.
- *  - ONE sender thread drains an outbound BlockingQueue — this is exactly one
- *    writer per socket, so writes can never interleave or corrupt.
- *  - A shared AtomicBoolean 'closed' guarantees socket close, registry
- *    removal and chunk hand-back run EXACTLY ONCE, whichever thread
- *    (sender, receiver, monitor-forced close) discovers the death first.
+ * Handles one worker connection. One thread reads messages and routes them;
+ * another drains an outbound queue, so there is exactly one writer per
+ * socket and writes can never interleave. When the connection dies, the
+ * 'closed' flag makes sure the cleanup (close, registry, chunk hand-back)
+ * runs exactly once no matter which thread noticed first.
  */
 public final class ConnectionHandler implements Runnable {
 
     private final Socket socket;
-    private final Configuration conf;
     private final WorkerRegistry registry;
     private final ChunkManager chunks;
     private final ResultManager results;
@@ -39,13 +34,11 @@ public final class ConnectionHandler implements Runnable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     private volatile String workerId;
-    private volatile WorkerInfo info;
 
-    public ConnectionHandler(Socket socket, Configuration conf, WorkerRegistry registry,
+    public ConnectionHandler(Socket socket, WorkerRegistry registry,
                              ChunkManager chunks, ResultManager results,
                              CoordinatorState state, Broadcaster broadcaster) {
         this.socket = socket;
-        this.conf = conf;
         this.registry = registry;
         this.chunks = chunks;
         this.results = results;
@@ -70,9 +63,7 @@ public final class ConnectionHandler implements Runnable {
         return workerId;
     }
 
-    // ------------------------------------------------------------------
-    // Sender: the single writer to this socket
-    // ------------------------------------------------------------------
+    // The single writer to this socket.
 
     private void senderLoop() {
         DataOutputStream out;
@@ -97,9 +88,7 @@ public final class ConnectionHandler implements Runnable {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Receiver: single reader, routes each message
-    // ------------------------------------------------------------------
+    // The single reader: takes each message and routes it.
 
     private void receiverLoop() {
         DataInputStream in;
@@ -121,10 +110,7 @@ public final class ConnectionHandler implements Runnable {
         }
     }
 
-    /**
-     * @return true when the connection should stop reading
-     *         (BYE received, or system already in a terminal state).
-     */
+    /** @return true once the connection should stop reading. */
     private boolean dispatch(Message msg) {
         switch (msg.type) {
             case REGISTER: {
@@ -133,10 +119,11 @@ public final class ConnectionHandler implements Runnable {
                 int cores = (Integer) msg.fields[1];
                 InetSocketAddress addr = (InetSocketAddress) socket.getRemoteSocketAddress();
                 workerId = registry.register(hostname, addr.getAddress().getHostAddress(), cores);
-                info = registry.get(workerId);
+                WorkerInfo info = registry.get(workerId);
                 info.socket = socket;
                 info.outbox = outbox;
-                send(Message.registerAck(workerId, conf.target, conf.charset, conf.passwordLength));
+                send(Message.registerAck(workerId, Constants.TARGET_HEX,
+                        Constants.CHARSET, Constants.PASSWORD_LENGTH));
                 return false;
             }
             case CHUNK_REQUEST: {
@@ -163,20 +150,18 @@ public final class ConnectionHandler implements Runnable {
                 long rate = (Long) msg.fields[3];
                 if (rate > 0) i.measuredRate = rate;
                 i.hashesDoneTotal = hashesDone;
-                // Sanity: a heartbeat carrying a chunk id that is no longer this
-                // worker's is stale info (its chunk was already reassigned);
-                // ignore the chunk reference, keep the liveness update.
-                i.currentChunkId = chunks.getChunk(chunkId) != null
-                        && workerId.equals(chunks.getChunk(chunkId).owner)
-                        && chunks.getChunk(chunkId).status == ChunkManager.ChunkStatus.ASSIGNED
-                        ? chunkId : i.currentChunkId;
+                // If the heartbeat names a chunk that is no longer this
+                // worker's, just ignore the chunk part — keep the liveness.
+                ChunkManager.ChunkRecord rec = chunks.getChunk(chunkId);
+                if (rec != null && rec.status == ChunkManager.ChunkStatus.ASSIGNED
+                        && workerId.equals(rec.owner)) {
+                    i.currentChunkId = chunkId;
+                }
                 return false;
             }
             case CHUNK_DONE: {
                 expectWorker("CHUNK_DONE", (String) msg.fields[0]);
-                WorkerInfo i = requireInfo(workerId);
                 long chunkId = (Long) msg.fields[1];
-                i.hashesDoneTotal += 0; // (hashes counted by range length)
                 chunks.markDone(workerId, chunkId); // stale/duplicate: silently ignored
                 return false;
             }
@@ -210,7 +195,6 @@ public final class ConnectionHandler implements Runnable {
         } else if (!workerId.equals(claimedId)) {
             System.err.println("[conn] " + what + " names unknown id " + claimedId
                     + " on connection of " + workerId + ", ignoring");
-            workerId = claimedId;
         }
     }
 
@@ -220,9 +204,7 @@ public final class ConnectionHandler implements Runnable {
         return i;
     }
 
-    // ------------------------------------------------------------------
-    // Exactly-once cleanup
-    // ------------------------------------------------------------------
+    // Cleanup, run at most once (the 'closed' flag decides).
 
     private void cleanup(String why, Throwable cause) {
         if (!closed.compareAndSet(false, true)) return;
