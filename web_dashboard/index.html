@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Distributed SHA-256 Cracker — Dashboard</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">&#9638;</span>
+      <div>
+        <h1>SHA-256 Cracker Dashboard</h1>
+        <div class="subtitle">Coordinator monitoring &mdash; live</div>
+      </div>
+    </div>
+    <div id="conn-pill" class="pill pill-idle">Connecting&hellip;</div>
+  </header>
+
+  <main>
+    <!-- Result hero: shown as soon as the coordinator finds the password -->
+    <section id="result-hero" class="panel result-hero" hidden>
+      <div class="result-label">&#127919; Password Found</div>
+      <div class="result-pass" id="result-pass"></div>
+      <div class="result-meta">
+        <span>Found at <b id="result-time"></b></span>
+        <button id="copy-pass" type="button">Copy to clipboard</button>
+      </div>
+      <div class="result-digest" id="result-digest" hidden></div>
+    </section>
+
+    <!-- A. Overview cards -->
+    <section class="cards" id="cards">
+      <div class="card"><div class="card-label">Connected Workers</div><div class="card-value" id="card-workers">0</div><div class="card-sub" id="card-workers-sub">0 of 0 ever</div></div>
+      <div class="card"><div class="card-label">Active CPU Cores</div><div class="card-value" id="card-cores">0</div><div class="card-sub">across online workers</div></div>
+      <div class="card"><div class="card-label">Aggregate Hashrate</div><div class="card-value" id="card-hashrate">0 H/s</div><div class="card-sub">all online workers</div></div>
+      <div class="card"><div class="card-label">Keyspace Progress</div><div class="card-value" id="card-progress">0%</div><div class="card-sub" id="card-progress-sub">0 / 0 candidates</div></div>
+      <div class="card"><div class="card-label">System Health</div><div class="card-value" id="card-health">Idle</div><div class="card-sub" id="card-health-sub">state: INITIALIZING</div></div>
+    </section>
+
+    <!-- E. Search progress -->
+    <section class="panel">
+      <h2>Search Progress</h2>
+      <div class="progress-wrap">
+        <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+        <div class="progress-pct" id="progress-pct">0.0000%</div>
+      </div>
+      <div class="progress-meta">
+        <span>Searched: <b id="km-searched">0</b></span>
+        <span>Total keyspace: <b id="km-total">0</b></span>
+        <span class="found-banner" id="found-banner" hidden></span>
+      </div>
+    </section>
+
+    <!-- B. Throughput chart -->
+    <section class="panel">
+      <h2>Aggregate Throughput <span class="h2-sub" id="chart-now"></span></h2>
+      <canvas id="chart" height="160" width="900"></canvas>
+      <div class="chart-legend">hashes/second &mdash; last 5 minutes (1 sample / s)</div>
+    </section>
+
+    <!-- C. Workers table + D. details -->
+    <section class="grid-2">
+      <div class="panel">
+        <h2>Connected Workers</h2>
+        <div class="table-wrap">
+          <table id="workers-table">
+            <thead>
+              <tr>
+                <th>Worker</th><th>IP Address</th><th>Device Type</th>
+                <th>Active Cores</th><th>Hashrate</th><th>Status</th><th>Health</th>
+              </tr>
+            </thead>
+            <tbody id="workers-tbody"></tbody>
+          </table>
+          <div id="workers-empty" class="empty-row">No workers connected.</div>
+        </div>
+      </div>
+      <div class="panel" id="details-panel">
+        <h2>Worker Details</h2>
+        <div id="worker-details" class="empty-row">Select a worker row to see details (device info, CPU, last heartbeat, hashrate history).</div>
+      </div>
+    </section>
+
+    <!-- Disconnected workers -->
+    <section class="panel">
+      <h2>Recently Disconnected <span class="h2-sub">last 20</span></h2>
+      <div class="table-wrap">
+        <table id="dead-table">
+          <thead>
+            <tr><th>Worker</th><th>IP Address</th><th>Cores</th><th>Hashrate (at exit)</th><th>Last Seen</th><th>Reason</th></tr>
+          </thead>
+          <tbody id="dead-tbody"></tbody>
+        </table>
+        <div id="dead-empty" class="empty-row">No disconnected workers yet.</div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">Read-only monitoring. Data source: Coordinator state (WorkerRegistry / ChunkManager). Updates every 1s via WebSocket.</footer>
+  <script src="app.js"></script>
+</body>
+</html>

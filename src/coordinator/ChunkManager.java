@@ -108,7 +108,7 @@ public final class ChunkManager {
         if (rate < 1) rate = 200_000L * Math.max(1, info != null ? info.cores : 1);
         // Chunk covers ~chunkWindowSec seconds of hashing at the measured rate.
         // long chunkSize = Math.min(50_000_000L, Math.max(1_000L, rate * conf.chunkWindowSec));
-        long chunkSize = Math.min(1_000L, Math.max(1_000L, rate * conf.chunkWindowSec));
+        long chunkSize = Math.min(10_000L, Math.max(1_000L, rate * conf.chunkWindowSec));
 
         synchronized (lock) {
             if (state.isTerminal()) return new Finished();

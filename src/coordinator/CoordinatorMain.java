@@ -1,6 +1,8 @@
 package coordinator;
 
 import common.Configuration;
+import coordinator.dashboard.DashboardServer;
+import coordinator.dashboard.MonitorService;
 
 import java.io.IOException;
 
@@ -18,10 +20,14 @@ import java.io.IOException;
  *     -> ResultManager     (FOUND validation + global stop)
  *     -> NetworkServer     (accept loop, one handler thread per Worker)
  *     -> HeartbeatMonitor  (deadline checker -> ChunkManager)
+ *     -> dashboard.MonitorService + dashboard.DashboardServer
+ *            (real-time web dashboard on port 9001, read-only)
  *
- * Runs until the state machine reaches FINISHED_FOUND or FINISHED_NOT_FOUND,
- * then closes the accept loop. Worker connections are daemon threads and die
- * with the JVM.
+ * Runs until the state machine reaches FINISHED_FOUND or FINISHED_NOT_FOUND.
+ * On FINISHED_FOUND the process stays alive (dashboard on :9001 remains
+ * reachable so the found password can be viewed in the web UI); the
+ * operator ends it with Ctrl+C. On FINISHED_NOT_FOUND it shuts down.
+ * Worker connections are daemon threads and die with the JVM.
  */
 public final class CoordinatorMain {
 
@@ -57,9 +63,13 @@ public final class CoordinatorMain {
         NetworkServer server = new NetworkServer(conf.serverPort, conf, registry, chunks,
                 results, state, broadcaster);
         HeartbeatMonitor monitor = new HeartbeatMonitor(chunks, registry);
+        MonitorService monitorService = new MonitorService(registry, chunks, state, conf.targetHex());
+        DashboardServer dashboardServer = new DashboardServer(monitorService);
 
         state.toRunning();
         monitor.start();
+        monitorService.start();
+        dashboardServer.start();
 
         final long[] finishedAt = new long[1];
         Thread acceptThread = new Thread(() -> {
@@ -89,11 +99,33 @@ public final class CoordinatorMain {
         }
         finishedAt[0] = System.currentTimeMillis();
 
-        // Terminal: make sure nobody is still connected, then shut down.
+        // Terminal: make sure nobody is still connected.
         if (state.current() == CoordinatorState.State.FINISHED_NOT_FOUND) {
             server.broadcastFinished(false);
         }
-        shutdownQuietly(server, monitor, results, registry, state, chunks);
+
+        if (state.current() == CoordinatorState.State.FINISHED_FOUND) {
+            // Keep the process alive so the result stays visible in the web
+            // dashboard (port 9001) at any time — a live worker connection
+            // also keeps serving until it closes. Worker/monitor threads are
+            // daemon and already idle here; Ctrl+C ends the process.
+            final String found = state.foundCandidate();
+            System.out.println();
+            System.out.println("=== PASSWORD FOUND: " + found
+                    + " (by " + state.foundByWorker() + ") ===");
+            System.out.println("Dashboard remains available at http://<host>:9001/");
+            System.out.println("Press Ctrl+C to exit.");
+            Runtime.getRuntime().addShutdownHook(new Thread(() ->
+                    System.out.println("[shutdown] exiting (dashboard closed)")));
+            try {
+                Thread.sleep(Long.MAX_VALUE); // park forever; Ctrl+C (shutdown hook) ends it
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            // Interrupted (Ctrl+C or exit) — fall through to shut down.
+        }
+        shutdownQuietly(server, monitor, results, registry, state, chunks,
+                monitorService, dashboardServer);
     }
 
     private static void printStatusLine(WorkerRegistry registry, ChunkManager chunks) {
@@ -111,7 +143,11 @@ public final class CoordinatorMain {
 
     private static void shutdownQuietly(NetworkServer server, HeartbeatMonitor monitor,
                                         ResultManager results, WorkerRegistry registry,
-                                        CoordinatorState state, ChunkManager chunks) {
+                                        CoordinatorState state, ChunkManager chunks,
+                                        MonitorService monitorService,
+                                        DashboardServer dashboardServer) {
+        monitorService.stop();
+        dashboardServer.stop();
         monitor.stop();
         results.shutdown();
         server.stop();

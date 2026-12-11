@@ -60,7 +60,7 @@ public final class Configuration {
      * @throws IllegalArgumentException with a clear message on any invalid input.
      */
     public static Configuration fromConsole(BufferedReader in, PrintStream out) {
-        String target = "fd5f56b40a79a385708428e7b32ab996a681080a166a2206e750eb4819186145";
+        String target = "dd77d2afa39ca78fa21f13d09673f1621bd5940ef8cef32166025dbe8457617b";
         while (target.isEmpty()) {
             target = prompt(out, in, "SHA-256 target (64 hex chars)", "");
             if (target.isEmpty()) out.println("  -> target is required, please enter a 64-hex SHA-256 digest");
