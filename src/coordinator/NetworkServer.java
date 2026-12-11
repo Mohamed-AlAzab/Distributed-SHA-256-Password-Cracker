@@ -1,22 +1,16 @@
 package coordinator;
 
-import common.Configuration;
+import common.Constants;
 import common.Message;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.SocketException;
 
-/**
- * Opens a TCP ServerSocket and accepts Worker connections forever. Each
- * accepted socket gets its own ConnectionHandler running on its own thread,
- * so any number of Workers can be served simultaneously.
- */
+/** Accepts worker connections; each one gets its own handler thread. */
 public final class NetworkServer {
 
-    private final int port;
-    private final Configuration conf;
     private final WorkerRegistry registry;
     private final ChunkManager chunks;
     private final ResultManager results;
@@ -24,14 +18,11 @@ public final class NetworkServer {
     private final Broadcaster broadcaster;
 
     private volatile ServerSocket serverSocket;
-    private volatile Thread acceptThread;
     private volatile boolean running = true;
 
-    public NetworkServer(int port, Configuration conf, WorkerRegistry registry,
-                         ChunkManager chunks, ResultManager results,
+    public NetworkServer(WorkerRegistry registry, ChunkManager chunks,
+                         ResultManager results,
                          CoordinatorState state, Broadcaster broadcaster) {
-        this.port = port;
-        this.conf = conf;
         this.registry = registry;
         this.chunks = chunks;
         this.results = results;
@@ -39,11 +30,13 @@ public final class NetworkServer {
         this.broadcaster = broadcaster;
     }
 
-    /** Blocking: starts the accept loop on the caller thread. */
+    /** Blocks on the accept loop on the calling thread. */
     public void startAndAccept() throws IOException {
-        serverSocket = new ServerSocket(port);
-        serverSocket.setReuseAddress(true);
-        System.out.println("[server] listening on port " + port);
+        ServerSocket ss = new ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new InetSocketAddress(Constants.WORKER_PORT));
+        serverSocket = ss;
+        System.out.println("[server] listening on port " + Constants.WORKER_PORT);
         while (running) {
             Socket socket = serverSocket.accept();
             if (!running) {
@@ -53,14 +46,14 @@ public final class NetworkServer {
             socket.setTcpNoDelay(true);
             System.out.println("[server] connection from " + socket.getRemoteSocketAddress());
             ConnectionHandler handler = new ConnectionHandler(
-                    socket, conf, registry, chunks, results, state, broadcaster);
+                    socket, registry, chunks, results, state, broadcaster);
             Thread t = new Thread(handler, "conn-" + socket.getRemoteSocketAddress());
             t.setDaemon(true);
             t.start();
         }
     }
 
-    /** Broadcasts the terminal FINISHED to any worker that is still connected. */
+    /** Sends the final FINISHED to anyone still connected. */
     public void broadcastFinished(boolean found) {
         broadcaster.broadcast(Message.finished(found));
     }

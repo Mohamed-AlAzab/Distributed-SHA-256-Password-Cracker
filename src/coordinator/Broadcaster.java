@@ -3,12 +3,9 @@ package coordinator;
 import common.Message;
 
 /**
- * Fans a message out to every currently connected worker through each of
- * their per-connection outbound queues. Enqueueing is instant and each
- * connection's dedicated sender thread writes it to the socket, so an ABORT
- * reaches every live worker as soon as its queue is serviced — no new
- * connections, no polling, which is what keeps the cluster-wide stop under
- * the 1-second budget.
+ * Sends one message to every connected worker. It just puts the message in
+ * each worker's outbox; the worker's own sender thread does the actual
+ * writing. Used for the ABORT and the final FINISHED.
  */
 public final class Broadcaster {
 

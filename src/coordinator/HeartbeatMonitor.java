@@ -4,20 +4,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+import common.Constants;
+
 /**
- * A single scheduled tick (~1 s) that:
- *  1. marks workers whose heartbeat is overdue as dead (disconnect path:
- *     socket closed, registry entry removed, in-flight chunk handed back),
- *  2. asks ChunkManager to expire overdue chunk leases.
- *
- * It never mutates chunk state itself — it only triggers ChunkManager, so
- * there is exactly one code path that changes chunk ownership.
+ * Ticks once a second and closes the sockets of workers that stopped
+ * heartbeating, then asks ChunkManager to expire overdue chunk leases.
  */
 public final class HeartbeatMonitor {
-
-    static final long HEARTBEAT_INTERVAL_MS = 1_000;
-    /** A worker is dead after this many missed heartbeats. */
-    static final long HEARTBEAT_GRACE_MS = 10_000;
 
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "heartbeat-monitor");
@@ -35,9 +28,9 @@ public final class HeartbeatMonitor {
     }
 
     public void start() {
-        timer.scheduleAtFixedRate(this::tick, HEARTBEAT_INTERVAL_MS,
-                HEARTBEAT_INTERVAL_MS, TimeUnit.MILLISECONDS);
-        System.out.println("[monitor] heartbeat monitor started (tick=" + HEARTBEAT_INTERVAL_MS + " ms)");
+        timer.scheduleAtFixedRate(this::tick, Constants.MONITOR_TICK_MS,
+                Constants.MONITOR_TICK_MS, TimeUnit.MILLISECONDS);
+        System.out.println("[monitor] heartbeat monitor started (tick=" + Constants.MONITOR_TICK_MS + " ms)");
     }
 
     private void tick() {
@@ -45,14 +38,12 @@ public final class HeartbeatMonitor {
         try {
             long now = System.currentTimeMillis();
 
-            // 1. Detect workers that stopped sending heartbeats. Closing the
-            //    socket makes the connection's receiver/sender threads notice
-            //    and run the shared exactly-once cleanup (registry remove +
-            //    in-flight chunk handed back to ChunkManager).
+            // Close anyone who went quiet; the connection's own cleanup
+            // then takes care of the registry and the in-flight chunk.
             for (String s : registry.ids()) {
                 WorkerInfo info = registry.get(s);
                 if (info == null) continue;
-                if (now - info.lastHeartbeatMs > HEARTBEAT_GRACE_MS) {
+                if (now - info.lastHeartbeatMs > Constants.HEARTBEAT_GRACE_MS) {
                     System.out.println("[monitor] " + s + " missed heartbeats, closing socket");
                     try {
                         if (info.socket != null) info.socket.close();
@@ -61,8 +52,7 @@ public final class HeartbeatMonitor {
                 }
             }
 
-            // 2. Expire overdue chunk leases (also covers chunks of live workers
-            //    whose sender/receiver threads are wedged).
+            // Also expire chunks whose lease time is up.
             int n = chunks.expireOverdueLeases();
             if (n > 0) System.out.println("[monitor] expired " + n + " lease(s)");
         } catch (Throwable t) {

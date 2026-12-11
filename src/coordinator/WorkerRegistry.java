@@ -5,23 +5,13 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * Stores information about connected Workers:
- * worker ID, IP address, hostname, CPU cores, last heartbeat, current chunk,
- * and measured hashing speed.
- *
- * Thread-safe: backed by a ConcurrentHashMap; individual fields live on
- * WorkerInfo (volatile).
- */
+/** All currently connected workers, keyed by id. */
 public final class WorkerRegistry {
 
     private final Map<String, WorkerInfo> workers = new ConcurrentHashMap<>();
     private final AtomicLong idCounter = new AtomicLong(0);
 
-    /**
-     * Registers a new worker and returns its immutable ID.
-     * Called by the connection handler on REGISTER.
-     */
+    /** Adds a worker and returns its fresh id. */
     public String register(String hostname, String ip, int cores) {
         String id = "worker-" + idCounter.incrementAndGet();
         WorkerInfo info = new WorkerInfo(id, hostname, ip, cores);
@@ -34,7 +24,7 @@ public final class WorkerRegistry {
         return workers.get(workerId);
     }
 
-    /** Removes a worker; called exactly once per connection (see cleanup CAS). */
+    /** Removes a worker; the connection cleanup guarantees this runs once. */
     public void remove(String workerId) {
         WorkerInfo removed = workers.remove(workerId);
         if (removed != null) System.out.println("[registry] removed " + removed);

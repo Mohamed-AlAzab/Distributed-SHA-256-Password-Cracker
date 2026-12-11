@@ -1,77 +1,98 @@
 package coordinator;
 
-import common.Configuration;
+import common.Constants;
 import coordinator.dashboard.DashboardServer;
 import coordinator.dashboard.MonitorService;
 
 import java.io.IOException;
 
 /**
- * Entry point of the Coordinator process.
+ * Wires all the parts together and runs until the run is over.
  *
- * Wiring (dependency order matters — every component gets its collaborators
- * through the constructor, no globals):
- *
- *   Configuration  (validated, keyspace computed)
- *     -> CoordinatorState
- *     -> WorkerRegistry
- *     -> ChunkManager      (lock owner)
- *     -> Broadcaster
- *     -> ResultManager     (FOUND validation + global stop)
- *     -> NetworkServer     (accept loop, one handler thread per Worker)
- *     -> HeartbeatMonitor  (deadline checker -> ChunkManager)
- *     -> dashboard.MonitorService + dashboard.DashboardServer
- *            (real-time web dashboard on port 9001, read-only)
- *
- * Runs until the state machine reaches FINISHED_FOUND or FINISHED_NOT_FOUND.
- * On FINISHED_FOUND the process stays alive (dashboard on :9001 remains
- * reachable so the found password can be viewed in the web UI); the
- * operator ends it with Ctrl+C. On FINISHED_NOT_FOUND it shuts down.
- * Worker connections are daemon threads and die with the JVM.
+ * After the password is found the process stays up so the result can still
+ * be read from the web dashboard; Ctrl+C ends it. When the keyspace runs
+ * out with no match, it shuts itself down.
  */
 public final class CoordinatorMain {
 
-    public static void main(String[] args) {
-        System.out.println("=== Distributed SHA-256 Cracker — COORDINATOR ===");
-        System.out.println("Configuration is entered interactively (press Enter to accept a default).");
-        System.out.println();
-
-        Configuration conf;
+    /**
+     * Touches the search configuration (this is what triggers class
+     * initialization of Constants, if it has not happened yet) and turns a
+     * bad value into a clean error message + exit code 2 instead of a
+     * stack trace.
+     */
+    private static void validateOrExit() {
         try {
-            java.io.BufferedReader in = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8));
-            conf = Configuration.fromConsole(in, System.out);
-        } catch (IllegalArgumentException e) {
-            System.err.println("Configuration error: " + e.getMessage());
-            System.exit(2);
-            return;
+            String problem = Constants.validateSearchConfig();
+            if (problem != null) {
+                fail(problem);
+            }
+        } catch (ExceptionInInitializerError
+                 | IllegalStateException
+                 | ArithmeticException
+                 | IllegalArgumentException e) {
+            // A value in Constants.java that fails during class
+            // initialization (bad target hex, empty/duplicate charset,
+            // negative length, keyspace overflow) lands here.
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            fail(describe(cause));
         }
+    }
+
+    /** Turns a configuration failure into a message a human can act on. */
+    private static String describe(Throwable t) {
+        if (t instanceof ArithmeticException) {
+            return "the keyspace (N^L) does not fit in a 64-bit counter — "
+                   + "reduce the charset size or the password length";
+        }
+        return t.getMessage() == null ? t.toString() : t.getMessage();
+    }
+
+    private static void fail(String problem) {
+        System.err.println("Configuration error: " + problem);
+        System.err.println("Fix the value in src/common/Constants.java and restart.");
+        System.exit(2);
+    }
+
+    public static void main(String[] args) {
+        validateOrExit();
+
+        System.out.println("=== Distributed SHA-256 Cracker — COORDINATOR ===");
 
         System.out.println();
-        System.out.println("[config] target=" + conf.targetHex());
-        System.out.println("[config] charset=" + conf.charset + " length=" + conf.passwordLength
-                + " keyspace=" + conf.totalSpace);
-        System.out.println("[config] port=" + conf.serverPort
-                + " chunkWindow=" + conf.chunkWindowSec + "s"
-                + " leaseTimeout=" + conf.leaseTimeoutMs + "ms");
+        System.out.println("[config] target=" + Constants.TARGET_HEX);
+        System.out.println("[config] charset=" + Constants.CHARSET + " length=" + Constants.PASSWORD_LENGTH
+                + " keyspace=" + Constants.TOTAL_SPACE);
+        System.out.println("[config] port=" + Constants.WORKER_PORT
+                + " chunkWindow=" + Constants.CHUNK_WINDOW_SEC + "s"
+                + " leaseTimeout=" + Constants.LEASE_TIMEOUT_MS + "ms");
 
         CoordinatorState state = new CoordinatorState();
         WorkerRegistry registry = new WorkerRegistry();
-        ChunkManager chunks = new ChunkManager(conf, registry, state);
+        ChunkManager chunks = new ChunkManager(registry, state);
         Broadcaster broadcaster = new Broadcaster(registry);
-        ResultManager results = new ResultManager(conf, registry, chunks, state, broadcaster);
-        NetworkServer server = new NetworkServer(conf.serverPort, conf, registry, chunks,
+        ResultManager results = new ResultManager(registry, chunks, state, broadcaster);
+        NetworkServer server = new NetworkServer(registry, chunks,
                 results, state, broadcaster);
         HeartbeatMonitor monitor = new HeartbeatMonitor(chunks, registry);
-        MonitorService monitorService = new MonitorService(registry, chunks, state, conf.targetHex());
+        MonitorService monitorService = new MonitorService(registry, chunks, state, Constants.TARGET_HEX);
         DashboardServer dashboardServer = new DashboardServer(monitorService);
 
+        // A dashboard failure must never crash or stop the Coordinator:
+        // if its port is busy the Coordinator simply runs without it.
+        boolean dashboardUp = true;
+        try {
+            dashboardServer.start();
+        } catch (Exception | LinkageError e) {
+            dashboardUp = false;
+            System.err.println("[dashboard] unavailable (" + e
+                    + ") — continuing without the dashboard");
+        }
         state.toRunning();
         monitor.start();
         monitorService.start();
-        dashboardServer.start();
 
-        final long[] finishedAt = new long[1];
+        final long finishedAt = System.currentTimeMillis();
         Thread acceptThread = new Thread(() -> {
             try {
                 server.startAndAccept();
@@ -87,7 +108,7 @@ public final class CoordinatorMain {
         acceptThread.setDaemon(true);
         acceptThread.start();
 
-        // Park the main thread until the state machine is terminal.
+        // Wait here (printing progress) until the run is over.
         while (!state.isTerminal()) {
             try {
                 Thread.sleep(500);
@@ -97,32 +118,30 @@ public final class CoordinatorMain {
             }
             printStatusLine(registry, chunks);
         }
-        finishedAt[0] = System.currentTimeMillis();
+        System.out.printf("[timing] took %d ms to reach terminal state%n",
+                System.currentTimeMillis() - finishedAt);
 
-        // Terminal: make sure nobody is still connected.
         if (state.current() == CoordinatorState.State.FINISHED_NOT_FOUND) {
             server.broadcastFinished(false);
         }
 
         if (state.current() == CoordinatorState.State.FINISHED_FOUND) {
-            // Keep the process alive so the result stays visible in the web
-            // dashboard (port 9001) at any time — a live worker connection
-            // also keeps serving until it closes. Worker/monitor threads are
-            // daemon and already idle here; Ctrl+C ends the process.
+            // Sleep forever (Ctrl+C ends it) so the result stays visible
+            // in the web dashboard.
             final String found = state.foundCandidate();
             System.out.println();
             System.out.println("=== PASSWORD FOUND: " + found
                     + " (by " + state.foundByWorker() + ") ===");
-            System.out.println("Dashboard remains available at http://<host>:9001/");
+            if (dashboardUp) {
+                System.out.println("Dashboard remains available at http://<host>:" + Constants.DASHBOARD_PORT + "/");
+            }
             System.out.println("Press Ctrl+C to exit.");
-            Runtime.getRuntime().addShutdownHook(new Thread(() ->
-                    System.out.println("[shutdown] exiting (dashboard closed)")));
             try {
-                Thread.sleep(Long.MAX_VALUE); // park forever; Ctrl+C (shutdown hook) ends it
+                Thread.sleep(Long.MAX_VALUE);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            // Interrupted (Ctrl+C or exit) — fall through to shut down.
+            // Woken up — fall through to shut down.
         }
         shutdownQuietly(server, monitor, results, registry, state, chunks,
                 monitorService, dashboardServer);

@@ -7,20 +7,9 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Local parallel hashing engine for ONE assigned chunk.
- *
- * A fixed thread pool sized to the machine's physical core count
- * (Runtime.getRuntime().availableProcessors()). An assigned chunk
- * [start, end) is split into N contiguous sub-ranges, one HashTask per
- * sub-range, sharing one CancellationManager for the whole chunk:
- *
- *  - first match anywhere claims the shared result,
- *  - cancellation flag (external cancel/found) is observed by every task
- *    at its checkpoint,
- *  - on stop the pool is shut down (shutdown() -> grace -> shutdownNow()).
- *
- * This class never touches the network — it only exposes execute() to the
- * WorkerMain orchestration.
+ * Hashes one chunk using a thread pool with one thread per core. The chunk
+ * is split into contiguous sub-ranges, one task each. Whoever finds a match
+ * wins the shared result; cancelling stops everyone at their next checkpoint.
  */
 public final class LocalExecutor {
 
@@ -43,11 +32,8 @@ public final class LocalExecutor {
     }
 
     /**
-     * Hash the given chunk with the local pool. Blocks until every sub-task
-     * has either finished the range, found the match, or been cancelled.
-     *
-     * @return the shared cancellation state for the chunk (holds the result
-     *         if any task won it, plus the total hashes counted for the chunk).
+     * Hashes the chunk and blocks until it is done, found, or cancelled.
+     * @return the shared state (result, if found, and hashes counted).
      */
     public CancellationManager execute(long start, long end,
                                        String charset, int length, byte[] target) {
@@ -72,10 +58,8 @@ public final class LocalExecutor {
                 Thread.currentThread().interrupt();
                 break;
             } catch (java.util.concurrent.CancellationException ignored) {
-                // Expected: ABORT cancelled this future. The cancellation flag
-                // has already told sibling tasks to stop; just keep waiting.
+                // ABORT cancelled it; the others have been told to stop too.
             } catch (java.util.concurrent.ExecutionException e) {
-                // A task failed unexpectedly — stop the pool, surface to caller.
                 System.err.println("[local] task failed: " + e.getCause());
                 cancel();
                 break;
@@ -85,7 +69,7 @@ public final class LocalExecutor {
         return cancellation;
     }
 
-    /** Stop all in-flight work for the current chunk. */
+    /** Stops whatever chunk is running. */
     public void cancel() {
         if (running != null) {
             for (Future<?> f : running) f.cancel(true);
