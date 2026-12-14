@@ -32,6 +32,8 @@ public final class ConnectionHandler implements Runnable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     private volatile String workerId;
+    /** The registration this connection made; stale after a remove with a newer one. */
+    private volatile WorkerInfo myInfo;
 
     public ConnectionHandler(Socket socket, WorkerRegistry registry,
                              ChunkManager chunks, ResultManager results,
@@ -117,9 +119,9 @@ public final class ConnectionHandler implements Runnable {
                 int cores = (Integer) msg.fields[1];
                 InetSocketAddress addr = (InetSocketAddress) socket.getRemoteSocketAddress();
                 workerId = registry.register(hostname, addr.getAddress().getHostAddress(), cores);
-                WorkerInfo info = registry.get(workerId);
-                info.socket = socket;
-                info.outbox = outbox;
+                myInfo = registry.get(workerId);
+                myInfo.socket = socket;
+                myInfo.outbox = outbox;
                 send(Message.registerAck(workerId, Constants.TARGET_HEX,
                         Constants.CHARSET, Constants.PASSWORD_LENGTH));
                 return false;
@@ -127,7 +129,7 @@ public final class ConnectionHandler implements Runnable {
             case CHUNK_REQUEST: {
                 expectWorker("CHUNK_REQUEST", (String) msg.fields[0]);
                 long rate = (Long) msg.fields[1];
-                WorkerInfo i = requireInfo(workerId);
+                WorkerInfo i = myInfo;
                 if (rate > 0) i.measuredRate = rate;
                 ChunkManager.RequestResult r = chunks.requestChunk(workerId);
                 if (r instanceof ChunkManager.Assign a) {
@@ -141,7 +143,7 @@ public final class ConnectionHandler implements Runnable {
             }
             case HEARTBEAT: {
                 expectWorker("HEARTBEAT", (String) msg.fields[0]);
-                WorkerInfo i = requireInfo(workerId);
+                WorkerInfo i = myInfo;
                 i.lastHeartbeatMs = System.currentTimeMillis();
                 long chunkId = (Long) msg.fields[1];
                 long hashesDone = (Long) msg.fields[2];
@@ -196,21 +198,17 @@ public final class ConnectionHandler implements Runnable {
         }
     }
 
-    private WorkerInfo requireInfo(String id) {
-        WorkerInfo i = registry.get(id);
-        if (i == null) throw new IllegalStateException("unregistered worker " + id);
-        return i;
-    }
-
     // Cleanup, run at most once.
 
     private void cleanup(String why, Throwable cause) {
         if (!closed.compareAndSet(false, true)) return;
         System.out.println("[conn] cleanup(" + why + ") worker=" + workerId
                 + (cause != null ? " cause=" + cause : ""));
-        if (workerId != null) {
-            chunks.handleDisconnect(workerId);
-            registry.remove(workerId);
+        // Only remove the registration if it's still this connection's. A device
+        // that reconnected in the meantime owns a newer WorkerInfo; we keep that.
+        if (workerId != null && myInfo != null) {
+            chunks.handleDisconnect(workerId, myInfo);
+            registry.remove(workerId, myInfo);
         }
         try {
             outbox.clear();

@@ -61,6 +61,8 @@ public final class MonitorService {
     private final String targetHex;
 
     private final Map<String, WRecord> records = new ConcurrentHashMap<>();
+    /** Worker ids ever seen this run, so a rejoining worker isn't counted twice. */
+    private final java.util.Set<String> everSeen = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final List<Disconnected> disconnected = new ArrayList<>(); // newest first, size <= 20
     private final ArrayDeque<Sample> aggregateHistory = new ArrayDeque<>();
     private int totalEverConnected = 0;
@@ -97,7 +99,7 @@ public final class MonitorService {
             // Refresh the records of workers who are here.
             for (WorkerInfo info : registry.all()) {
                 WRecord r = records.computeIfAbsent(info.workerId, id -> {
-                    totalEverConnected++;
+                    if (everSeen.add(id)) totalEverConnected++;
                     return newRecord(info);
                 });
                 r.hostname = info.hostname;
@@ -171,7 +173,7 @@ public final class MonitorService {
         Json workers = Json.begin().beginArray();
         synchronized (records) {
             List<WRecord> list = new ArrayList<>(records.values());
-            list.sort((a, b) -> a.id.compareTo(b.id));
+            list.sort(MonitorService::compareWorkerIds);
             for (WRecord r : list) {
                 boolean healthy = (now - r.lastHeartbeatMs) <= UNHEALTHY_AFTER_MS;
                 if (!healthy) unhealthy++;
@@ -246,6 +248,27 @@ public final class MonitorService {
                 .member("disconnected").raw(dis.toString())
                 .end()
                 .toString();
+    }
+
+    /** Order worker-2 before worker-10 (numeric, not lexicographic). */
+    private static int compareWorkerIds(WRecord a, WRecord b) {
+        int na = workerNumber(a.id), nb = workerNumber(b.id);
+        if (na != nb) return Integer.compare(na, nb);
+        return a.id.compareTo(b.id);
+    }
+
+    /** The number in "worker-N", or -1 when the id doesn't follow that shape. */
+    private static int workerNumber(String id) {
+        if (id == null) return -1;
+        int i = id.length();
+        int j = i;
+        while (j > 0 && Character.isDigit(id.charAt(j - 1))) j--;
+        if (j == i) return -1; // all digits: not a worker id
+        try {
+            return Integer.parseInt(id.substring(j));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     private long currentChunk(String id) {

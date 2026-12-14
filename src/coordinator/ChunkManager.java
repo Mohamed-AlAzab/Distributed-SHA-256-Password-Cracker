@@ -80,9 +80,12 @@ public final class ChunkManager {
         WorkerInfo info = registry.get(workerId);
         long rate = info != null ? info.measuredRate : 0;
         if (rate < 1) rate = 200_000L * Math.max(1, info != null ? info.cores : 1); // guess until measured
-        // Size the chunk to ~CHUNK_WINDOW_SEC seconds of hashing.
-        long chunkSize = Math.min(Constants.CHUNK_SIZE_MAX,
-                Math.max(Constants.CHUNK_SIZE_MIN, rate * Constants.CHUNK_WINDOW_SEC));
+        // Mobile workers pause when backgrounded; give them a smaller chunk.
+        boolean mobile = info != null && isMobile(info.hostname);
+        int window = mobile ? Constants.CHUNK_WINDOW_SEC_MOBILE : Constants.CHUNK_WINDOW_SEC;
+        long max = mobile ? Constants.CHUNK_SIZE_MAX_MOBILE : Constants.CHUNK_SIZE_MAX;
+        // Size the chunk to ~`window` seconds of hashing.
+        long chunkSize = Math.min(max, Math.max(Constants.CHUNK_SIZE_MIN, rate * window));
 
         synchronized (lock) {
             if (state.isTerminal()) return new Finished();
@@ -110,6 +113,14 @@ public final class ChunkManager {
             long end = Math.min(start + chunkSize, totalSpace);
             return assignNew(workerId, start, end);
         }
+    }
+
+    /** Phones advertise a recognizable hostname (iPhone, iPad, Android, Samsung, …). */
+    private static boolean isMobile(String hostname) {
+        if (hostname == null) return false;
+        String h = hostname.toLowerCase();
+        return h.contains("iphone") || h.contains("ipad") || h.contains("android")
+                || h.contains("samsung") || h.contains("pixel") || h.contains("mobile");
     }
 
     private RequestResult assignNew(String workerId, long start, long end) {
@@ -205,10 +216,13 @@ public final class ChunkManager {
         return n;
     }
 
-    /** A worker dropped off: its chunk, if any, goes back to the queue. */
-    public void handleDisconnect(String workerId) {
+    /**
+     * A worker dropped off: its chunk, if any, goes back to the queue.
+     * The info must be the one that owns this connection, so a stale dying
+     * connection can't expire the chunk of a reconnected registration.
+     */
+    public void handleDisconnect(String workerId, WorkerInfo info) {
         synchronized (lock) {
-            WorkerInfo info = registry.get(workerId);
             if (info != null && info.currentChunkId >= 0) {
                 expireChunkForWorker(info, "disconnected");
             }

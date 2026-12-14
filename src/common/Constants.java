@@ -36,6 +36,12 @@ public final class Constants {
     public static final long CHUNK_SIZE_MIN = 1_000;
     public static final long CHUNK_SIZE_MAX = 5_000_000L;
 
+    // Phones pause (screen off, backgrounded, thermal throttle), so a chunk that
+    // overruns its lease wastes its range on re-hash. Give mobile workers a
+    // shorter, smaller chunk: ~CHUNK_WINDOW_SEC_MOBILE of work, capped lower.
+    public static final int CHUNK_WINDOW_SEC_MOBILE = 5;
+    public static final long CHUNK_SIZE_MAX_MOBILE = 1_000_000L;
+
     // Timing. Keep HEARTBEAT_GRACE_MS comfortably above one
     // WORKER_HEARTBEAT_MS so a slow tick is not mistaken for a dead worker.
     public static final long LEASE_TIMEOUT_MS = 30_000L;         // max quiet time on a chunk
