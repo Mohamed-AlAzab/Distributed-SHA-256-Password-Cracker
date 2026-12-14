@@ -1,5 +1,6 @@
 package worker;
 
+import common.Constants;
 import common.Keyspace;
 import common.Message;
 import common.MessageType;
@@ -13,45 +14,74 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Entry point of the Worker process.
- *
- * Startup sequence (implplan section 2 / task list):
- *   1. connect to the Coordinator (manual input: host, port),
- *   2. send REGISTER(hostname, cores), wait for REGISTER_ACK,
- *   3. start the NetworkClient sender + receiver and the
- *      HeartbeatScheduler (independent 1 s tick),
- *   4. work loop: CHUNK_REQUEST -> {CHUNK_ASSIGN | NO_WORK | FINISHED}:
- *        - CHUNK_ASSIGN: LocalExecutor runs the chunk on the local pool,
- *          a match goes through ResultReporter (at most one FOUND),
- *          an uneventful completion goes through CHUNK_DONE;
- *        - NO_WORK: sleep ~500 ms and ask again (not an exit condition);
- *        - FINISHED / ABORT: stop the pool, send BYE, close the socket,
- *          and exit cleanly (well inside the 1-second stop budget).
- *
- * The networking code never hashes; all hashing lives in
- * LocalExecutor/HashTask, which this class only schedules and waits on.
+ * A worker: connect, register, then a loop of ask-for-work,
+ * hash the chunk, report the result. On NO_WORK it waits a bit and
+ * asks again; on FINISHED or ABORT it shuts down.
  */
 public final class WorkerMain {
 
     private static final long NO_WORK_RETRY_MS = 500;
     private static final long CONNECT_TIMEOUT_MS = 5_000;
 
-    // ------------------------------------------------------------------
-    // Manual input — edit these values before running the worker.
-    // (Same "just edit the value" approach used for the Coordinator.)
-    // ------------------------------------------------------------------
-    private static final String COORDINATOR_HOST = "192.168.0.176 "; // change to the Coordinator's IP/hostname
-    private static final int COORDINATOR_PORT = 9000;           // must match the Coordinator's --port
+    /** Used when host/port come from nowhere else. */
+    private static final String DEFAULT_COORDINATOR_HOST = "192.168.1.3";
 
-    public static void main(String[] args) {
-        WorkerMain worker = new WorkerMain();
-        int exitCode = worker.run(COORDINATOR_HOST, COORDINATOR_PORT);
-        System.exit(exitCode);
+    /**
+     * Where the coordinator is, in order of preference:
+     *
+     *   1. command line:      java worker.WorkerMain [host] [port]
+     *   2. system properties: -Dcoordinator.host=... -Dcoordinator.port=...
+     *   3. defaults:          192.168.1.3 : Constants.WORKER_PORT (9000)
+     */
+    public static String resolveHost(String[] args) {
+        if (args.length >= 1 && !args[0].isBlank()) return args[0].trim();
+        String prop = System.getProperty("coordinator.host");
+        if (prop != null && !prop.isBlank()) return prop.trim();
+        return DEFAULT_COORDINATOR_HOST;
     }
 
-    // ------------------------------------------------------------------
-    // Worker state
-    // ------------------------------------------------------------------
+    public static int resolvePort(String[] args) {
+        if (args.length >= 2 && !args[1].isBlank()) return parsePort(args[1]);
+        String prop = System.getProperty("coordinator.port");
+        if (prop != null && !prop.isBlank()) return parsePort(prop);
+        return Constants.WORKER_PORT;
+    }
+
+    private static int parsePort(String raw) {
+        int p;
+        try {
+            p = Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            System.err.println("Invalid coordinator port: " + raw.trim() + " (not a number)");
+            throw new IllegalArgumentException("invalid port", e);
+        }
+        if (p < 1 || p > 65535) {
+            System.err.println("Invalid coordinator port: " + p + " (must be 1-65535)");
+            throw new IllegalArgumentException("invalid port");
+        }
+        return p;
+    }
+
+    private record Endpoint(String host, int port) {}
+
+    /** Read host/port from args or system properties, or exit. */
+    private static Endpoint endpointOrExit(String[] args) {
+        try {
+            return new Endpoint(resolveHost(args), resolvePort(args));
+        } catch (IllegalArgumentException e) {
+            System.err.println("Usage: java worker.WorkerMain [host] [port]\n"
+                    + "   or: java -Dcoordinator.host=HOST -Dcoordinator.port=PORT worker.WorkerMain");
+            System.exit(2);
+            throw e; // System.exit never returns, but the compiler doesn't know that
+        }
+    }
+
+    public static void main(String[] args) {
+        Endpoint ep = endpointOrExit(args);
+        WorkerMain worker = new WorkerMain();
+        int exitCode = worker.run(ep.host(), ep.port());
+        System.exit(exitCode);
+    }
 
     private NetworkClient client;
     private LocalExecutor local;
@@ -68,18 +98,14 @@ public final class WorkerMain {
     private final AtomicBoolean aborted = new AtomicBoolean(false);
     private volatile String abortInfo = null;
 
-    /** Response slot for the work loop: the message that answered the last CHUNK_REQUEST. */
+    /** The coordinator's answer to the last work request. */
     private volatile Message nextChunkMsg = null;
-    /** Completion slot for the registration handshake (set before REGISTER is sent). */
+    /** Completed when the REGISTER_ACK arrives. */
     private volatile CompletableFuture<String> pendingAck = null;
 
     private final AtomicLong totalHashed = new AtomicLong(0);
     private final long startedAtMs = System.currentTimeMillis();
     private volatile long currentChunkId = -1;
-
-    // ------------------------------------------------------------------
-    // Run
-    // ------------------------------------------------------------------
 
     private int run(String host, int port) {
         System.out.println("=== Distributed SHA-256 Cracker — WORKER ===");
@@ -97,20 +123,17 @@ public final class WorkerMain {
             return 1;
         }
 
-        // 2. Dispatcher + receiver first, then send REGISTER (the ACK arrives
-        //    through the receiver even before the sender thread is needed to
-        //    carry more traffic — but start the sender now anyway).
+        // Start reading before we register — the ACK may arrive any moment.
         client.setDispatcher(new CoordinatorDispatcher());
         client.startSender();
         client.startReceiver();
         String hostname = hostname();
+        pendingAck = new CompletableFuture<>();
         client.send(Message.register(hostname, Runtime.getRuntime().availableProcessors()));
-
         System.out.println("[worker] REGISTER sent (hostname=" + hostname + ")");
 
-        // 3. Wait for REGISTER_ACK (bounded).
-        CompletableFuture<String> ack = new CompletableFuture<>();
-        pendingAck = ack;
+        // Wait for the ACK (up to 10 s).
+        CompletableFuture<String> ack = pendingAck;
         boolean gotAck = false;
         try {
             ack.get(10, TimeUnit.SECONDS);
@@ -128,22 +151,19 @@ public final class WorkerMain {
                 + " length=" + passwordLength + ")");
         reporter = new ResultReporter(workerId, client);
 
-        // 4. Heartbeats (independent tick).
         heartbeats = new HeartbeatScheduler(workerId, client,
                 this::measuredRate, totalHashed::get, () -> currentChunkId);
         heartbeats.start();
 
-        // 5. Work loop.
+        // The main loop: ask for work, wait for the answer, do it.
         while (!finished.get() && !aborted.get() && !client.isClosed()) {
             client.send(Message.chunkRequest(workerId, measuredRate()));
-            // Wait for the coordinator's answer (CHUNK_ASSIGN / NO_WORK / FINISHED)
-            // without spinning hot.
             while (nextChunkMsg == null && !finished.get() && !aborted.get() && !client.isClosed()) {
-                sleep(QuietSleepMs());
+                sleep(QUIET_SLEEP_MS);
             }
             Message response = nextChunkMsg;
             nextChunkMsg = null;
-            if (response == null) continue; // finished/aborted/closed — re-check loop condition
+            if (response == null) break; // finished, aborted, or connection closed
 
             if (response.type == MessageType.FINISHED) {
                 System.out.println("[worker] FINISHED received (found=" + response.fields[0] + ")");
@@ -162,17 +182,12 @@ public final class WorkerMain {
                 workChunk(chunkId, start, end);
                 continue;
             }
-            // Anything else on this connection is protocol noise — ignore.
         }
 
         return finishCleanly();
     }
 
-    private static final int QuietSleepMs() { return 25; }
-
-    // ------------------------------------------------------------------
-    // Chunk execution (blocking; called only by the work loop)
-    // ------------------------------------------------------------------
+    private static final long QUIET_SLEEP_MS = 25;
 
     private void workChunk(long chunkId, long start, long end) {
         currentChunkId = chunkId;
@@ -183,7 +198,8 @@ public final class WorkerMain {
 
         if (aborted.get()) {
             System.out.println("[worker] chunk #" + chunkId + " stopped by ABORT (" + abortInfo + ")");
-            return; // range may be partly done: coordinator reassigns via its disconnect/lease path
+            // The coordinator will hand the range out again.
+            return;
         }
         if (found != null) {
             reporter.report(chunkId, found);
@@ -195,10 +211,6 @@ public final class WorkerMain {
                 + totalHashed.get() + " rate=" + measuredRate() + "/s)");
         currentChunkId = -1;
     }
-
-    // ------------------------------------------------------------------
-    // Metrics
-    // ------------------------------------------------------------------
 
     private long measuredRate() {
         long elapsedMs = System.currentTimeMillis() - startedAtMs;
@@ -222,10 +234,6 @@ public final class WorkerMain {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Inbound messages
-    // ------------------------------------------------------------------
-
     private final class CoordinatorDispatcher implements NetworkClient.MessageDispatcher {
 
         public boolean onMessage(Message msg) {
@@ -243,7 +251,7 @@ public final class WorkerMain {
                 case FINISHED:
                     finished.set(true);
                     nextChunkMsg = msg;
-                    return true; // terminal: stop reading
+                    return true;
                 case CHUNK_ASSIGN:
                 case NO_WORK:
                     nextChunkMsg = msg;
@@ -274,19 +282,13 @@ public final class WorkerMain {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Shutdown
-    // ------------------------------------------------------------------
-
-    /** Order: BYE (queued for the dedicated sender) -> stop heartbeats -> stop pool -> close. */
     private int finishCleanly() {
         shutDown("done");
         return 0;
     }
 
     private void shutDown(String why) {
-        // Give the queued BYE (and any in-flight FOUND/CHUNK_DONE) a brief grace
-        // window to be drained by the single sender thread before we tear down.
+        // Give the sender a moment to flush what's still queued.
         sleep(50);
         if (heartbeats != null) heartbeats.stop();
         if (local != null) local.shutdown();

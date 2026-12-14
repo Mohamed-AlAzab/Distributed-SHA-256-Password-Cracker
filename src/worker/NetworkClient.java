@@ -16,25 +16,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * One TCP connection from a Worker to the Coordinator.
- *
- * Mirrors the Coordinator's ConnectionHandler model: ONE dedicated sender
- * thread drains a BlockingQueue<Message> (exactly one writer per socket, so
- * writes can never interleave), and ONE receiver thread reads framed messages
- * and hands each to a MessageDispatcher. A shared AtomicBoolean 'closed'
- * guarantees the socket is closed and cleanup runs exactly once, whichever
- * thread (sender, receiver, or an external close) discovers the death first.
- *
- * This class never hashes; the hashing side lives in LocalExecutor/HashTask
- * and is orchestrated by WorkerMain.
+ * One TCP connection to the coordinator: a sender thread (the only
+ * writer), a receiver thread that passes messages to a dispatcher,
+ * and cleanup that runs exactly once.
  */
 public final class NetworkClient {
 
-    /** Receives every inbound message; returning true stops the receiver loop. */
+    /** Gets each message from the coordinator; return true to stop. */
     public interface MessageDispatcher {
         boolean onMessage(Message msg);
 
-        /** Invoked exactly once when the connection closes (either direction). */
+        /** Called once when the connection closes. */
         default void onDisconnect() {
         }
     }
@@ -45,8 +37,8 @@ public final class NetworkClient {
 
     private final BlockingQueue<Message> outbox = new LinkedBlockingQueue<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    /** Set by the receiver on an I/O failure; inspected for clean-shutdown decisions. */
-    private final AtomicReference<Throwable> failure = new AtomicReference<>(null);
+    /** The I/O error, if the connection died. */
+    private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
     private MessageDispatcher dispatcher;
     private volatile Thread senderThread;
@@ -59,13 +51,12 @@ public final class NetworkClient {
         this.socket.setTcpNoDelay(true);
     }
 
-    /** Connect to the Coordinator at host:port with a bounded timeout. */
     public static NetworkClient connect(String host, int port, int timeoutMs) throws IOException {
         Socket sock = new Socket();
         try {
             sock.connect(new InetSocketAddress(host, port), timeoutMs);
             NetworkClient client = new NetworkClient(sock);
-            sock.setSoTimeout(30_000); // idle-read guard; Protocol.read blocks on readInt
+            sock.setSoTimeout(30_000); // don't block forever on a dead link
             return client;
         } catch (IOException e) {
             try { sock.close(); } catch (IOException ignored) { }
@@ -77,28 +68,22 @@ public final class NetworkClient {
         this.dispatcher = dispatcher;
     }
 
-    /** Enqueue an outbound message. The single sender thread performs the write. */
+    /** Queue a message; the sender thread writes it. */
     public void send(Message msg) {
         if (!closed.get()) outbox.offer(msg);
     }
 
-    /** Start the single-writer sender thread. */
     public void startSender() {
         senderThread = new Thread(this::senderLoop, "worker-sender");
         senderThread.setDaemon(true);
         senderThread.start();
     }
 
-    /** Start the single-reader receiver thread. */
     public void startReceiver() {
         receiverThread = new Thread(this::receiverLoop, "worker-receiver");
         receiverThread.setDaemon(true);
         receiverThread.start();
     }
-
-    // ------------------------------------------------------------------
-    // Sender: the single writer to this socket
-    // ------------------------------------------------------------------
 
     private void senderLoop() {
         try {
@@ -116,17 +101,13 @@ public final class NetworkClient {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Receiver: single reader, hands each message to the dispatcher
-    // ------------------------------------------------------------------
-
     private void receiverLoop() {
         try {
             while (!closed.get()) {
                 Message msg = Protocol.read(input);
                 MessageDispatcher d = dispatcher;
                 if (d == null) continue;
-                if (d.onMessage(msg)) break; // terminal (FINISHED) — stop reading
+                if (d.onMessage(msg)) break;
             }
         } catch (IOException e) {
             socketDead(e);
@@ -135,7 +116,6 @@ public final class NetworkClient {
         }
     }
 
-    /** Record an I/O failure and force-close so the worker can shut down. */
     private void socketDead(Throwable cause) {
         failure.compareAndSet(null, cause);
         try {
@@ -152,10 +132,7 @@ public final class NetworkClient {
         return failure.get();
     }
 
-    /**
-     * Block until the connection is closed (terminal message, I/O failure,
-     * or an explicit close), so WorkerMain can then perform its final cleanup.
-     */
+    /** Wait until the connection is fully closed. */
     public void awaitClose() {
         while (!closed.get()) {
             try {
@@ -167,9 +144,7 @@ public final class NetworkClient {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Exactly-once cleanup
-    // ------------------------------------------------------------------
+    /** Runs once, by whatever noticed the socket died. */
 
     private void cleanup(String why) {
         if (!closed.compareAndSet(false, true)) return;

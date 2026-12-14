@@ -4,43 +4,24 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 
 /**
- * Minimal JSON writer for the dashboard snapshot.
- *
- * JDK-only (no external JSON library). Supports object, array, string,
- * number, boolean and null. Strings are fully escaped (quotes, backslash
- * and control characters), so an untrusted worker hostname can never break
- * out of a JSON string value.
- *
- * <p>Usage sketch:
- * <pre>
- * Json j = Json.begin();
- * j.beginObject()
- *  .str("state", "RUNNING")
- *  .member("workers").beginArray();
- * for (Worker w : ...) { j.beginObject().str("id",w.id).num("cores",w.cores).end(); }
- * j.end(); // ends array
- * j.end(); // ends root object
- * out.println(j);
- * </pre>
+ * A tiny JSON writer — no library needed. Strings are escaped properly.
  */
 public final class Json {
 
     private final StringBuilder sb = new StringBuilder(1024);
-    /** Open containers in order, innermost last. */
+    /** One entry per open container: true = array. */
     private final Deque<Boolean> arrays = new ArrayDeque<>();
-    /** For each open container: does the next value need a leading comma? */
+    /** Whether the next value needs a leading comma. */
     private final Deque<Boolean> comma = new ArrayDeque<>();
-    /** Set by {@link #member(String)}; consumed by the next value writer. */
+    /** Key set by member(), written out with the next value. */
     private String pendingKey = null;
 
     private Json() {}
 
-    /** Create a fresh writer with nothing started. */
+    /** Fresh writer. */
     public static Json begin() {
         return new Json();
     }
-
-    // ---- containers ------------------------------------------------------
 
     public Json beginObject() {
         comma();
@@ -62,7 +43,7 @@ public final class Json {
         return this;
     }
 
-    /** End the innermost open container (object or array). */
+    /** Close the innermost container ({ } or [ ]). */
     public Json end() {
         if (arrays.isEmpty()) throw new IllegalStateException("end() with no open container");
         if (arrays.pop()) sb.append(']');
@@ -72,7 +53,7 @@ public final class Json {
         return this;
     }
 
-    /** Declare the key of the next member (must be inside an object). */
+    /** The next value goes under this key. */
     public Json member(String key) {
         if (arrays.isEmpty() || arrays.peek()) {
             throw new IllegalStateException("member() outside an object: " + key);
@@ -80,8 +61,6 @@ public final class Json {
         pendingKey = key;
         return this;
     }
-
-    // ---- scalar values --------------------------------------------------
 
     public Json str(String key, String value) {
         openMember(key);
@@ -113,7 +92,7 @@ public final class Json {
         return this;
     }
 
-    /** Append a raw JSON fragment as the next value/key (used to splice sub-builders). */
+    /** Paste a JSON fragment made by another writer. */
     public Json raw(String json) {
         comma();
         String key = consumeKey();
@@ -122,8 +101,6 @@ public final class Json {
         markValue();
         return this;
     }
-
-    // ---- array elements ---------------------------------------------------
 
     public Json elStr(String value) {
         checkArray("elStr");
@@ -155,8 +132,6 @@ public final class Json {
         return sb.toString();
     }
 
-    // ---- internals ------------------------------------------------------
-
     private void openMember(String key) {
         comma();
         if (arrays.peek()) throw new IllegalStateException("keyed value inside array: " + key);
@@ -180,7 +155,6 @@ public final class Json {
     }
 
     private void markValue() {
-        // The innermost open container needs a comma before the next value.
         if (!comma.isEmpty()) {
             comma.pop();
             comma.push(true);

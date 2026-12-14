@@ -1,6 +1,5 @@
 package coordinator;
 
-import java.util.ArrayList;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Map;
@@ -8,26 +7,17 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
-import common.Configuration;
+import common.Constants;
 
 /**
- * Owns all correctness-critical distributed state:
- *
- *  - the frontier (nextUnassignedIndex), chunk table, pending-expired queue,
- *    completed ranges and the finished decision,
- *  - every mutation happens under the single shared lock,
- *  - chunk records are immutable: each transition creates a new record.
- *
- * Hashing never happens while the lock is held — only bookkeeping — so lock
- * contention stays negligible.
+ * Tracks all chunks: who holds what, and how much is done.
+ * One lock protects everything; hashing never happens under it.
  */
 public final class ChunkManager {
 
-    /** Chunk lifecycle: UNASSIGNED does not exist as a stored state; a range
-     *  is either ASSIGNED (to a worker) or waiting in the pending queue. */
     public enum ChunkStatus { ASSIGNED, COMPLETED, EXPIRED }
 
-    /** Immutable chunk record. */
+    /** One chunk: a range of the keyspace and who currently holds it. */
     public static final class ChunkRecord {
         public final long id;
         public final long start;      // inclusive global index
@@ -51,69 +41,56 @@ public final class ChunkManager {
         }
     }
 
-    /** Result of a chunk request: an assignment, no-work, or clean finish. */
+    /** What a CHUNK_REQUEST gets back. */
     public interface RequestResult {}
 
     public record Assign(long chunkId, long start, long end) implements RequestResult {}
     public record NoWork() implements RequestResult {}
     public record Finished() implements RequestResult {}
 
-    private final Configuration conf;
     private final WorkerRegistry registry;
     private final CoordinatorState state;
 
     private final long totalSpace;
 
-    /** The single shared lock guarding every shared structure below. */
     private final Object lock = new Object();
 
     private final AtomicLong chunkIdCounter = new AtomicLong(0);
-    /** Frontier: how much of the keyspace has been handed out at least once. */
+    /** How far new ground has been handed out. */
     private long nextUnassignedIndex = 0;
-    /** All known chunks, newest id first. */
     private final Map<Long, ChunkRecord> chunks = new ConcurrentHashMap<>();
-    /** Ranges of expired assignments, waiting to be reassigned under new ids. */
+    /** Expired ranges, waiting to go out again under new ids. */
     private final Deque<long[]> pendingExpired = new ArrayDeque<>(); // [start, end]
-    /** Disjoint completed ranges; the only source of progress. */
+    /** Completed ranges, merged so they never overlap. */
     private final TreeMap<Long, Long> completedRanges = new TreeMap<>();
-    /** Total hashes completed (sum of finished ranges), for progress logging. */
-    private volatile long completedHashes = 0;
+    private int assignedChunks = 0;
+    /** Chunks with a FOUND being checked; they hold back the finished check. */
+    private final java.util.HashSet<Long> inFlightFounds = new java.util.HashSet<>();
 
-    public ChunkManager(Configuration conf, WorkerRegistry registry, CoordinatorState state) {
-        this.conf = conf;
+    public ChunkManager(WorkerRegistry registry, CoordinatorState state) {
         this.registry = registry;
         this.state = state;
-        this.totalSpace = conf.totalSpace;
+        this.totalSpace = Constants.TOTAL_SPACE;
     }
 
-    // ------------------------------------------------------------------
-    // Assignment
-    // ------------------------------------------------------------------
-
-    /**
-     * Serves a CHUNK_REQUEST: hands out a new chunk from the frontier, or a
-     * reassignment of an expired range, or NO_WORK, or FINISHED.
-     *
-     * @param workerId the requesting worker (must be registered)
-     * @return the request result; caller enqueues CHUCk_ASSIGN / NO_WORK /
-     *         FINISHED appropriately.
-     */
+    /** Answer a CHUNK_REQUEST: a chunk, NO_WORK, or FINISHED. */
     public RequestResult requestChunk(String workerId) {
-        // No new work once a result has been decided (pending broadcast or
-        // terminal); workers already holding chunks simply finish or abort.
         if (state.current() != CoordinatorState.State.RUNNING) return new Finished();
 
         WorkerInfo info = registry.get(workerId);
         long rate = info != null ? info.measuredRate : 0;
-        if (rate < 1) rate = 200_000L * Math.max(1, info != null ? info.cores : 1);
-        // Chunk covers ~chunkWindowSec seconds of hashing at the measured rate.
-        // long chunkSize = Math.min(50_000_000L, Math.max(1_000L, rate * conf.chunkWindowSec));
-        long chunkSize = Math.min(10_000L, Math.max(1_000L, rate * conf.chunkWindowSec));
+        if (rate < 1) rate = 200_000L * Math.max(1, info != null ? info.cores : 1); // guess until measured
+        // Mobile workers pause when backgrounded; give them a smaller chunk.
+        boolean mobile = info != null && isMobile(info.hostname);
+        int window = mobile ? Constants.CHUNK_WINDOW_SEC_MOBILE : Constants.CHUNK_WINDOW_SEC;
+        long max = mobile ? Constants.CHUNK_SIZE_MAX_MOBILE : Constants.CHUNK_SIZE_MAX;
+        // Size the chunk to ~`window` seconds of hashing.
+        long chunkSize = Math.min(max, Math.max(Constants.CHUNK_SIZE_MIN, rate * window));
 
         synchronized (lock) {
             if (state.isTerminal()) return new Finished();
 
-            // 1) Reassign expired work first (preserves ordering of lost ranges).
+            // Expired ranges go back out first, then new ground.
             if (!pendingExpired.isEmpty()) {
                 long[] range = pendingExpired.pollFirst();
                 long start = range[0], end = Math.min(range[1], totalSpace);
@@ -122,11 +99,12 @@ public final class ChunkManager {
                 }
             }
 
-            // 2) Otherwise take from the frontier.
             long start = nextUnassignedIndex;
             if (start >= totalSpace) {
-                // Frontier exhausted: finished only if nothing is in flight.
-                if (!hasAssignedChunks() && pendingExpired.isEmpty()) {
+                // Nothing new left. Finished means: nothing in flight,
+                // nothing waiting, and every index hashed.
+                if (assignedChunks == 0 && pendingExpired.isEmpty()
+                        && inFlightFounds.isEmpty() && isAllCompleted()) {
                     claimFinishedNotFound();
                     return new Finished();
                 }
@@ -137,13 +115,21 @@ public final class ChunkManager {
         }
     }
 
+    /** Phones advertise a recognizable hostname (iPhone, iPad, Android, Samsung, …). */
+    private static boolean isMobile(String hostname) {
+        if (hostname == null) return false;
+        String h = hostname.toLowerCase();
+        return h.contains("iphone") || h.contains("ipad") || h.contains("android")
+                || h.contains("samsung") || h.contains("pixel") || h.contains("mobile");
+    }
+
     private RequestResult assignNew(String workerId, long start, long end) {
-        // Caller holds lock.
         long id = chunkIdCounter.incrementAndGet();
-        long deadline = System.currentTimeMillis() + conf.leaseTimeoutMs;
+        long deadline = System.currentTimeMillis() + Constants.LEASE_TIMEOUT_MS;
         ChunkRecord rec = new ChunkRecord(id, start, end, ChunkStatus.ASSIGNED, workerId, deadline);
         chunks.put(id, rec);
         nextUnassignedIndex = Math.max(nextUnassignedIndex, end);
+        assignedChunks++;
 
         WorkerInfo info = registry.get(workerId);
         if (info != null) {
@@ -154,16 +140,9 @@ public final class ChunkManager {
         return new Assign(id, start, end);
     }
 
-    // ------------------------------------------------------------------
-    // Completion & faults
-    // ------------------------------------------------------------------
-
     /**
-     * Accepts a CHUNK_DONE. Only accepted when the worker is registered and
-     * the chunk is currently ASSIGNED to exactly that worker — a stale or
-     * duplicate completion is ignored so progress can never double-count.
-     *
-     * @return true if the completion was accepted.
+     * Accept a CHUNK_DONE, only if that worker still owns the chunk.
+     * Stale or duplicate completions are ignored.
      */
     public boolean markDone(String workerId, long chunkId) {
         synchronized (lock) {
@@ -177,21 +156,19 @@ public final class ChunkManager {
             chunks.put(chunkId, new ChunkRecord(rec.id, rec.start, rec.end,
                     ChunkStatus.COMPLETED, workerId, rec.leaseDeadlineMs));
             addCompletedRange(rec.start, rec.end);
+            assignedChunks--;
             info.currentChunkId = -1;
             info.chunkLeaseDeadlineMs = 0;
 
-            if (completedHashes == 0 || shouldLog()) {
-                System.out.println("[chunks] #" + chunkId + " completed, progress=" + progress() + "%");
-            }
+            System.out.println("[chunks] #" + chunkId + " completed (" + info.workerId + "), progress=" + progress() + "%");
             checkFinishedNotFound();
             return true;
         }
     }
 
     /**
-     * FOUND-path check (all under the shared lock, in one critical section):
-     * the worker is registered, the chunk exists, is currently ASSIGNED to
-     * that worker, and the candidate's global index is inside [start, end).
+     * True if the worker owns a chunk that contains this candidate.
+     * Marks the chunk in-flight until the result is settled.
      */
     public boolean validateFound(String workerId, long chunkId, long globalIndex) {
         synchronized (lock) {
@@ -199,30 +176,30 @@ public final class ChunkManager {
             ChunkRecord rec = chunks.get(chunkId);
             if (rec == null || rec.status != ChunkStatus.ASSIGNED) return false;
             if (!workerId.equals(rec.owner)) return false;
-            return rec.inside(globalIndex);
+            if (!rec.inside(globalIndex)) return false;
+            inFlightFounds.add(chunkId);
+            return true;
         }
     }
 
-    /**
-     * Re-checks under the lock that the given chunk is still ASSIGNED to the
-     * given worker. Called by ResultManager right before accepting a FOUND.
-     */
-    public boolean recheckOwnership(String workerId, long chunkId) {
+    /** A FOUND has been dealt with; unblocks the finished check. */
+    public void noteFoundResolved(long chunkId) {
         synchronized (lock) {
-            ChunkRecord rec = chunks.get(chunkId);
-            return rec != null && rec.status == ChunkStatus.ASSIGNED
-                    && workerId.equals(rec.owner)
-                    && registry.get(workerId) != null;
+            if (inFlightFounds.remove(chunkId)) {
+                claimFinishedNotFoundIfReady();
+            }
         }
     }
 
-    /**
-     * Expires all leases that are overdue. Called by HeartbeatMonitor each
-     * tick and by connection cleanup on disconnect. Expired ranges are queued
-     * for reassignment under brand-new chunk ids.
-     *
-     * @return number of chunks expired.
-     */
+    private void claimFinishedNotFoundIfReady() {
+        if (nextUnassignedIndex >= totalSpace && assignedChunks == 0
+                && pendingExpired.isEmpty() && inFlightFounds.isEmpty()
+                && isAllCompleted()) {
+            claimFinishedNotFound();
+        }
+    }
+
+    /** Expire chunks past their lease and queue their ranges again. */
     public int expireOverdueLeases() {
         long now = System.currentTimeMillis();
         int n = 0;
@@ -240,31 +217,28 @@ public final class ChunkManager {
     }
 
     /**
-     * A worker's connection died (or it sent BYE). Its in-flight chunk, if
-     * any, becomes reassignable immediately — the same path as a timed-out
-     * lease, so there is one reassignment mechanism, not two.
+     * A worker dropped off: its chunk, if any, goes back to the queue.
+     * The info must be the one that owns this connection, so a stale dying
+     * connection can't expire the chunk of a reconnected registration.
      */
-    public void handleDisconnect(String workerId) {
+    public void handleDisconnect(String workerId, WorkerInfo info) {
         synchronized (lock) {
-            WorkerInfo info = registry.get(workerId);
             if (info != null && info.currentChunkId >= 0) {
                 expireChunkForWorker(info, "disconnected");
             }
         }
     }
 
-    /** Caller must hold the lock. */
     private void expireChunkForWorker(WorkerInfo info, String why) {
         long chunkId = info.currentChunkId;
         ChunkRecord rec = chunks.get(chunkId);
         if (rec != null && rec.status == ChunkStatus.ASSIGNED && info.workerId.equals(rec.owner)) {
             chunks.put(chunkId, new ChunkRecord(rec.id, rec.start, rec.end,
                     ChunkStatus.EXPIRED, info.workerId, rec.leaseDeadlineMs));
-            // Re-enqueue only the uncompleted part: we do not know how far the
-            // dead worker got, so the safest choice is the whole range.
+            assignedChunks--;
+            // We don't know how far it got, so the whole range goes back out;
+            // re-hashing some of it is harmless.
             pendingExpired.addLast(new long[]{rec.start, rec.end});
-            info.currentChunkId = -1;
-            info.chunkLeaseDeadlineMs = 0;
             System.out.println("[chunks] #" + chunkId + " EXPIRED (" + why + "), range ["
                     + rec.start + ", " + rec.end + ") queued for reassignment");
         }
@@ -272,79 +246,75 @@ public final class ChunkManager {
         info.chunkLeaseDeadlineMs = 0;
     }
 
-    // ------------------------------------------------------------------
-    // Progress & termination
-    // ------------------------------------------------------------------
-
-    /** Caller must hold the lock. Inserts a disjoint completed range. */
+    /** Add a finished range, merging it with its neighbours. */
     private void addCompletedRange(long start, long end) {
-        // completedRanges may already contain overlapping ranges only from
-        // reassignment of the same [start,end) once — never concurrently,
-        // because a range is completed at most once per (range, id) pair and
-        // the same range can complete at most twice total (original + retry).
-        // We track progress via the completedHashes counter with a per-range
-        // completion set to keep it exact.
-        completedRanges.merge(start, end, (a, b) -> Math.max(a, b));
-        completedHashes += (end - start);
-        System.out.println("[progress] completed=" + completedRanges.size() + " ranges");
+        var it = completedRanges.headMap(end, true).lastEntry();
+        if (it != null && it.getKey() <= end) {
+            start = Math.min(start, it.getKey());
+            end = Math.max(end, it.getValue());
+            completedRanges.remove(it.getKey());
+        }
+        while (true) {
+            var next = completedRanges.higherKey(start);
+            if (next != null && next <= end) {
+                end = Math.max(end, completedRanges.remove(next));
+            } else {
+                break;
+            }
+        }
+        completedRanges.put(start, end);
     }
 
-    /** Percentage of the keyspace completed, 0-100 with 2 decimals. */
+    /** Percentage of the keyspace that is done. */
     public double progress() {
+        long completed;
+        synchronized (lock) {
+            completed = unionSize();
+        }
         if (totalSpace <= 0) return 100.0;
-        return Math.min(100.0, 100.0 * completedHashes / totalSpace);
+        return Math.min(100.0, 100.0 * completed / totalSpace);
     }
 
-    /** True once [0, totalSpace) has all been handed out at least once. */
+    /** How many candidates are done. */
+    public long completedSpace() {
+        synchronized (lock) {
+            return unionSize();
+        }
+    }
+
+    private long unionSize() {
+        long total = 0;
+        for (var e : completedRanges.entrySet()) total += e.getValue() - e.getKey();
+        return total;
+    }
+
+    /** True when every index has been handed out at least once. */
     public boolean frontierExhausted() {
         synchronized (lock) {
             return nextUnassignedIndex >= totalSpace;
         }
     }
 
-    /** Called from the lock-holding paths when all work may be done. */
     private void checkFinishedNotFound() {
-        // Caller holds lock.
-        if (nextUnassignedIndex >= totalSpace && !hasAssignedChunks() && pendingExpired.isEmpty()) {
-            claimFinishedNotFound();
-        }
+        claimFinishedNotFoundIfReady();
+    }
+
+    private boolean isAllCompleted() {
+        return unionSize() >= totalSpace;
     }
 
     private void claimFinishedNotFound() {
-        // Caller holds lock.
         System.out.println("[chunks] keyspace exhausted: FINISHED_NOT_FOUND");
         if (state.claimFinishedNotFound()) {
             System.out.println("[state] -> FINISHED_NOT_FOUND");
         }
     }
 
-    /** Caller must hold the lock. */
-    private boolean hasAssignedChunks() {
-        for (ChunkRecord r : chunks.values()) {
-            if (r.status == ChunkStatus.ASSIGNED && r.owner != null
-                    && registry.get(r.owner) != null) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean shouldLog() {
-        // Log about every 1% of progress to keep output readable.
-        double p = 100.0 * completedHashes / totalSpace;
-        return (long) (p * 100) / 100 != (long) ((p - 0.1) * 100) / 100;
-    }
-
-    /** Returns the chunk record for FOUND-validation (range check). */
     public ChunkRecord getChunk(long chunkId) {
         return chunks.get(chunkId);
     }
 
     public long totalSpace() {
         return totalSpace;
-    }
-
-    public Map<Long, ChunkRecord> snapshotChunks() {
-        return Map.copyOf(chunks);
     }
 }

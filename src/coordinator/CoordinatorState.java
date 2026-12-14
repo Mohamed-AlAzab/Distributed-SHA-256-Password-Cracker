@@ -3,14 +3,13 @@ package coordinator;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * The Coordinator state machine:
+ * The run's phases:
  *
  *   INITIALIZING → RUNNING → { FOUND_PENDING_BROADCAST → FINISHED_FOUND
  *                            | FINISHED_NOT_FOUND }
  *
- * Transitions are guarded by compare-and-set so a racing FOUND and a racing
- * FINISHED check can never both "win". The accepted FOUND candidate is kept
- * here so the ABORT broadcast and final log always use the verified value.
+ * Every jump is a compare-and-set, so "found" and "finished, not found"
+ * can never both win.
  */
 public final class CoordinatorState {
 
@@ -18,14 +17,14 @@ public final class CoordinatorState {
         INITIALIZING,
         RUNNING,
         FOUND_PENDING_BROADCAST,
-        /** Terminal: valid password found (ABORT broadcast complete). */
+        /** Password found; the run is over. */
         FINISHED_FOUND,
-        /** Terminal: entire keyspace exhausted, no match. */
+        /** Keyspace exhausted; no match. */
         FINISHED_NOT_FOUND
     }
 
     private final AtomicReference<State> state = new AtomicReference<>(State.INITIALIZING);
-    /** The validated candidate; non-null only in the FOUND path. */
+    /** The candidate we accepted, if any. */
     private volatile String foundCandidate;
     private volatile String foundByWorker;
 
@@ -54,10 +53,7 @@ public final class CoordinatorState {
         state.compareAndSet(State.INITIALIZING, State.RUNNING);
     }
 
-    /**
-     * Try to claim the FOUND transition.
-     * @return true if this caller won the race and owns the stop process.
-     */
+    /** Claim the win; only the first caller gets true. */
     public boolean claimFound(String candidate, String foundBy) {
         if (!state.compareAndSet(State.RUNNING, State.FOUND_PENDING_BROADCAST)) {
             return false;
@@ -71,20 +67,8 @@ public final class CoordinatorState {
         state.compareAndSet(State.FOUND_PENDING_BROADCAST, State.FINISHED_FOUND);
     }
 
-    /**
-     * Try to claim the clean-exhaustion transition.
-     * @return true if this caller won the race (no FOUND was ever accepted).
-     */
+    /** Claim the clean finish; mutually exclusive with claimFound(). */
     public boolean claimFinishedNotFound() {
-        if (!state.compareAndSet(State.RUNNING, State.FINISHED_NOT_FOUND)) {
-            return false;
-        }
-        // A FOUND that arrived between the RUNNING check and this point still
-        // counts: roll back so it takes the FOUND path instead.
-        if (foundCandidate != null) {
-            state.compareAndSet(State.FINISHED_NOT_FOUND, State.FOUND_PENDING_BROADCAST);
-            return false;
-        }
-        return true;
+        return state.compareAndSet(State.RUNNING, State.FINISHED_NOT_FOUND);
     }
 }
