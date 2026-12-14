@@ -2,11 +2,7 @@ package coordinator;
 
 import common.Message;
 
-/**
- * Sends one message to every connected worker. It just puts the message in
- * each worker's outbox; the worker's own sender thread does the actual
- * writing. Used for the ABORT and the final FINISHED.
- */
+/** Send one message to every connected worker. */
 public final class Broadcaster {
 
     private final WorkerRegistry registry;

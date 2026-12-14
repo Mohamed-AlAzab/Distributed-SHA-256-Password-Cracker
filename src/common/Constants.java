@@ -1,9 +1,7 @@
 package common;
 
 /**
- * The single place to change any setting — every constant used across the
- * whole project (target, char-set, ports, chunk and timing) lives here.
- * Edit a value, recompile, done.
+ * All the settings in one place. Change a value here and recompile.
  */
 public final class Constants {
 
@@ -42,19 +40,12 @@ public final class Constants {
     public static final long ABORT_TO_FINISHED_MS = 250L;
 
     /**
-     * Checks the search configuration a human can change: the target digest,
-     * the charset, the length, and whether N^L fits in a long. Called before
-     * the Coordinator starts, so a bad configuration is reported as a clean
-     * message and a non-zero exit code — never a stack trace.
-     *
-     * @return null if the configuration is usable, otherwise a
-     *         user-friendly error description.
+     * Check the settings a human can break (target, charset, length).
+     * @return null if fine, otherwise what's wrong with them.
      */
     public static String validateSearchConfig() {
         try {
-            // TARGET_HEX is parsed into TARGET_BYTES by the class initializer;
-            // a malformed digest would have thrown ArithmeticException/
-            // NumberFormatException/IllegalArgumentException during class init.
+            // Parsed already at class init; this catches anything odd a second time.
             Keyspace.hexToBytes(TARGET_HEX);
         } catch (IllegalArgumentException e) {
             return "invalid SEARCH_TARGET digest: " + e.getMessage();
@@ -81,10 +72,7 @@ public final class Constants {
     }
 
     static {
-        // Validate every timing/port/size value once, up front. (The search
-        // configuration itself is checked by validateSearchConfig() before
-        // the Coordinator starts, so a typo in the charset, length or
-        // target is reported as a friendly error, not a crash.)
+        // Sanity-check the numbers we can't fix from the command line.
         if (WORKER_PORT < 1 || WORKER_PORT > 65535) throw new IllegalStateException("Invalid WORKER_PORT: " + WORKER_PORT);
         if (DASHBOARD_PORT < 1 || DASHBOARD_PORT > 65535) throw new IllegalStateException("Invalid DASHBOARD_PORT: " + DASHBOARD_PORT);
         if (CHUNK_WINDOW_SEC < 1) throw new IllegalStateException("CHUNK_WINDOW_SEC must be >= 1 second");

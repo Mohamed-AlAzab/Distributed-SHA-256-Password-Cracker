@@ -4,9 +4,7 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 
 /**
- * A small JSON writer for the dashboard snapshot — no JSON library.
- * Strings are fully escaped, so a worker hostname can never break out of
- * its JSON string.
+ * A tiny JSON writer — no library needed. Strings are escaped properly.
  */
 public final class Json {
 
@@ -45,7 +43,7 @@ public final class Json {
         return this;
     }
 
-    /** Closes the innermost container. */
+    /** Close the innermost container ({ } or [ ]). */
     public Json end() {
         if (arrays.isEmpty()) throw new IllegalStateException("end() with no open container");
         if (arrays.pop()) sb.append(']');
@@ -55,7 +53,7 @@ public final class Json {
         return this;
     }
 
-    /** Says the next value belongs under this key. */
+    /** The next value goes under this key. */
     public Json member(String key) {
         if (arrays.isEmpty() || arrays.peek()) {
             throw new IllegalStateException("member() outside an object: " + key);
@@ -94,7 +92,7 @@ public final class Json {
         return this;
     }
 
-    /** Splices a JSON fragment built by another writer. */
+    /** Paste a JSON fragment made by another writer. */
     public Json raw(String json) {
         comma();
         String key = consumeKey();

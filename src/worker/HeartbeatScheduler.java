@@ -10,9 +10,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /**
- * Sends a heartbeat about every second on its own timer thread. Running
- * separately from the hashing pool means heartbeats keep coming even when
- * every core is busy hashing.
+ * Sends a heartbeat about every second. On its own thread, so heartbeats
+ * keep coming even when all cores are busy hashing.
  */
 public final class HeartbeatScheduler {
 

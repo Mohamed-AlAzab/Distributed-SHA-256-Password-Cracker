@@ -15,11 +15,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Handles one worker connection. One thread reads messages and routes them;
- * another drains an outbound queue, so there is exactly one writer per
- * socket and writes can never interleave. When the connection dies, the
- * 'closed' flag makes sure the cleanup (close, registry, chunk hand-back)
- * runs exactly once no matter which thread noticed first.
+ * Handles one worker connection. A reader thread takes messages and routes
+ * them; a sender thread is the only writer, so writes never interleave.
+ * When the connection dies, cleanup runs exactly once.
  */
 public final class ConnectionHandler implements Runnable {
 
@@ -54,7 +52,7 @@ public final class ConnectionHandler implements Runnable {
         receiverLoop();
     }
 
-    /** Enqueue an outbound message (thread-safe; the sender thread is the only writer). */
+    /** Queue a message to send (thread-safe). */
     public void send(Message msg) {
         if (!closed.get()) outbox.offer(msg);
     }
@@ -63,7 +61,7 @@ public final class ConnectionHandler implements Runnable {
         return workerId;
     }
 
-    // The single writer to this socket.
+    // The only writer to this socket.
 
     private void senderLoop() {
         DataOutputStream out;
@@ -88,7 +86,7 @@ public final class ConnectionHandler implements Runnable {
         }
     }
 
-    // The single reader: takes each message and routes it.
+    // The reader: takes each message and routes it.
 
     private void receiverLoop() {
         DataInputStream in;
@@ -110,7 +108,7 @@ public final class ConnectionHandler implements Runnable {
         }
     }
 
-    /** @return true once the connection should stop reading. */
+    /** Route one message. Returns true when the connection is done. */
     private boolean dispatch(Message msg) {
         switch (msg.type) {
             case REGISTER: {
@@ -150,8 +148,8 @@ public final class ConnectionHandler implements Runnable {
                 long rate = (Long) msg.fields[3];
                 if (rate > 0) i.measuredRate = rate;
                 i.hashesDoneTotal = hashesDone;
-                // If the heartbeat names a chunk that is no longer this
-                // worker's, just ignore the chunk part — keep the liveness.
+                // Ignore the chunk part unless the worker still owns it;
+                // the heartbeat itself still counts.
                 ChunkManager.ChunkRecord rec = chunks.getChunk(chunkId);
                 if (rec != null && rec.status == ChunkManager.ChunkStatus.ASSIGNED
                         && workerId.equals(rec.owner)) {
@@ -204,7 +202,7 @@ public final class ConnectionHandler implements Runnable {
         return i;
     }
 
-    // Cleanup, run at most once (the 'closed' flag decides).
+    // Cleanup, run at most once.
 
     private void cleanup(String why, Throwable cause) {
         if (!closed.compareAndSet(false, true)) return;
@@ -221,7 +219,7 @@ public final class ConnectionHandler implements Runnable {
         }
     }
 
-    /** Called by the monitor when heartbeats stop: force the close. */
+    /** Close now, called by the monitor when a worker goes quiet. */
     public void forceClose() {
         try {
             socket.close();

@@ -7,8 +7,8 @@ import java.util.concurrent.TimeUnit;
 import common.Constants;
 
 /**
- * Ticks once a second and closes the sockets of workers that stopped
- * heartbeating, then asks ChunkManager to expire overdue chunk leases.
+ * Ticks every second: closes workers that went quiet and expires
+ * chunk leases that are overdue.
  */
 public final class HeartbeatMonitor {
 
@@ -38,8 +38,7 @@ public final class HeartbeatMonitor {
         try {
             long now = System.currentTimeMillis();
 
-            // Close anyone who went quiet; the connection's own cleanup
-            // then takes care of the registry and the in-flight chunk.
+            // Close anyone who went quiet.
             for (String s : registry.ids()) {
                 WorkerInfo info = registry.get(s);
                 if (info == null) continue;
@@ -52,7 +51,7 @@ public final class HeartbeatMonitor {
                 }
             }
 
-            // Also expire chunks whose lease time is up.
+            // Expire chunks whose lease is up.
             int n = chunks.expireOverdueLeases();
             if (n > 0) System.out.println("[monitor] expired " + n + " lease(s)");
         } catch (Throwable t) {

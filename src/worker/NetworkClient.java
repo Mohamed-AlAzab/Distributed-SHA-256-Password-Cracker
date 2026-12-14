@@ -16,14 +16,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * One TCP connection to the coordinator. One thread sends (draining an
- * outbox, so there is exactly one writer per socket) and one thread
- * receives and passes each message to a dispatcher. On close, a shared
- * flag runs the cleanup exactly once.
+ * One TCP connection to the coordinator: a sender thread (the only
+ * writer), a receiver thread that passes messages to a dispatcher,
+ * and cleanup that runs exactly once.
  */
 public final class NetworkClient {
 
-    /** Gets each inbound message; returning true stops the receiver. */
+    /** Gets each message from the coordinator; return true to stop. */
     public interface MessageDispatcher {
         boolean onMessage(Message msg);
 
@@ -38,8 +37,8 @@ public final class NetworkClient {
 
     private final BlockingQueue<Message> outbox = new LinkedBlockingQueue<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    /** The I/O error, if the connection failed. */
-    private final AtomicReference<Throwable> failure = new AtomicReference<>(null);
+    /** The I/O error, if the connection died. */
+    private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
     private MessageDispatcher dispatcher;
     private volatile Thread senderThread;
@@ -57,7 +56,7 @@ public final class NetworkClient {
         try {
             sock.connect(new InetSocketAddress(host, port), timeoutMs);
             NetworkClient client = new NetworkClient(sock);
-            sock.setSoTimeout(30_000); // idle-read guard; Protocol.read blocks on readInt
+            sock.setSoTimeout(30_000); // don't block forever on a dead link
             return client;
         } catch (IOException e) {
             try { sock.close(); } catch (IOException ignored) { }
@@ -69,7 +68,7 @@ public final class NetworkClient {
         this.dispatcher = dispatcher;
     }
 
-    /** Puts a message in the outbox; the sender thread does the writing. */
+    /** Queue a message; the sender thread writes it. */
     public void send(Message msg) {
         if (!closed.get()) outbox.offer(msg);
     }
@@ -133,7 +132,7 @@ public final class NetworkClient {
         return failure.get();
     }
 
-    /** Waits until the connection is fully closed. */
+    /** Wait until the connection is fully closed. */
     public void awaitClose() {
         while (!closed.get()) {
             try {
@@ -145,7 +144,7 @@ public final class NetworkClient {
         }
     }
 
-    // Cleanup, run at most once.
+    /** Runs once, by whatever noticed the socket died. */
 
     private void cleanup(String why) {
         if (!closed.compareAndSet(false, true)) return;

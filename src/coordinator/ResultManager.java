@@ -10,10 +10,9 @@ import common.Keyspace;
 import common.Message;
 
 /**
- * Checks every FOUND message: is the worker known, is the candidate well
- * formed, does its hash match, does it fall inside a chunk the worker
- * owns? If all four pass, this worker wins the run: ABORT goes to everyone,
- * then FINISHED, and the state ends as FINISHED_FOUND.
+ * Checks every FOUND message: known worker? valid candidate? hash matches?
+ * inside a chunk the worker owns? If all pass, ABORT goes to everyone,
+ * then FINISHED.
  */
 public final class ResultManager {
 
@@ -86,19 +85,17 @@ public final class ResultManager {
         startGlobalStop();
     }
 
-    /** The global stop process: ABORT to everyone, then FINISHED. */
+    /** Stop everyone: send ABORT to all workers, then FINISHED shortly after. */
     private void startGlobalStop() {
         String candidate = state.foundCandidate();
         String foundBy = state.foundByWorker();
         long t0 = System.nanoTime();
 
-        // ABORT via each connection's existing queue -> dedicated sender thread
-        // writes it immediately; no new connections, no polling delay.
+        // ABORT goes out on each worker's existing connection.
         broadcaster.broadcast(Message.abort(candidate, foundBy));
         System.out.println("[stop] ABORT broadcast to " + registry.size() + " worker(s)");
 
-        // After a brief gap so workers observe the ABORT, send the terminal
-        // FINISHED on the same connections.
+        // Give the ABORT a moment to land, then send the final FINISHED.
         stopTimer.schedule(() -> {
             broadcaster.broadcast(Message.finished(true));
             state.toFinishedFound();

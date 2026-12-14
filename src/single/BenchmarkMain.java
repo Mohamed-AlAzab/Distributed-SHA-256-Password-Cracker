@@ -3,20 +3,17 @@ package single;
 import common.Constants;
 
 /**
- * Entry point for the single-process cracker and the speedup benchmark.
+ * Single-process entry point.
  *
- *   java single.BenchmarkMain bench   (default — runs the benchmark table)
- *   java single.BenchmarkMain search  (brute-forces the keyspace of the
- *                                      Constants target; prints the password
- *                                      or "NOT FOUND")
+ *   java single.BenchmarkMain bench   (default — the speedup table)
+ *   java single.BenchmarkMain search  (brute-force the Constants target)
  */
 public final class BenchmarkMain {
 
     public static void main(String[] args) {
         String mode = args.length > 0 ? args[0] : "bench";
 
-        // Same configuration validation as the Coordinator: a bad
-        // target/charset/length is a clean error + exit code 2.
+        // Same configuration validation as the Coordinator.
         try {
             String problem = Constants.validateSearchConfig();
             if (problem != null) {
@@ -30,7 +27,7 @@ public final class BenchmarkMain {
             String problem = (cause instanceof ArithmeticException)
                     ? "the keyspace (N^L) does not fit in a 64-bit counter — "
                       + "reduce the charset size or the password length"
-                    : (cause.getMessage() == null ? cause.toString() : cause.getMessage());
+                    : (cause.getMessage() != null ? cause.getMessage() : cause.toString());
             fail(problem);
         }
 

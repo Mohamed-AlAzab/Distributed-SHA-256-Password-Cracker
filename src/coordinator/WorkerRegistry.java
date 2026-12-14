@@ -24,7 +24,7 @@ public final class WorkerRegistry {
         return workers.get(workerId);
     }
 
-    /** Removes a worker; the connection cleanup guarantees this runs once. */
+    /** Remove a worker. */
     public void remove(String workerId) {
         WorkerInfo removed = workers.remove(workerId);
         if (removed != null) System.out.println("[registry] removed " + removed);

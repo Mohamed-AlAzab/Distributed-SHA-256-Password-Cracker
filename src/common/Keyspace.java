@@ -1,11 +1,9 @@
 package common;
 
 /**
- * Helpers for the search space. The whole keyspace is the interval
- * [0, N^L) where N is the charset size and L the password length: a
- * candidate is just an index written in base N with the charset as
- * digits, so "aaaaa" is index 0 and "99999" (with the default charset)
- * is the last index.
+ * The search space is [0, N^L): a candidate is just an index written
+ * in base N with the charset as digits. "aaaaa" is 0, "99999" is last.
+ * These are the helpers to move between the two views.
  */
 public final class Keyspace {
 
@@ -22,7 +20,7 @@ public final class Keyspace {
         return powExact(charset.length(), length);
     }
 
-    /** N^length, multiplying with overflow checks at every step. */
+    /** N^length, with an overflow check at every step. */
     private static long powExact(long base, int exp) {
         long result = 1;
         for (int i = 0; i < exp; i++) {
@@ -65,11 +63,10 @@ public final class Keyspace {
     }
 
     /**
-     * Odometer-style next candidate: bump the last character and carry,
-     * O(1) amortized — much cheaper than re-deriving each index from scratch.
+     * Like a car's odometer: bump the last character, carry when it wraps.
+     * Much faster than turning each index back into a string.
      *
-     * @return the next candidate, or null if this one is the last one
-     *         possible ("99999" with the default charset).
+     * @return the next candidate, or null if this was the last one.
      */
     public static String odometerIncrement(String candidate, String charset) {
         char[] chars = candidate.toCharArray();
@@ -84,7 +81,7 @@ public final class Keyspace {
         return null;
     }
 
-    /** Right length and every character in the charset. */
+    /** True if the string is a valid candidate: right length, only charset chars. */
     public static boolean isValidCandidate(String candidate, String charset, int length) {
         if (candidate == null || candidate.length() != length) return false;
         for (int i = 0; i < length; i++) {

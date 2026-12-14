@@ -13,22 +13,16 @@ import com.sun.net.httpserver.HttpServer;
 import common.Constants;
 
 /**
- * The read-only web dashboard, built on the JDK's com.sun.net.httpserver.
- * Serves (on the dashboard port, separate from the worker protocol port):
+ * The read-only web dashboard (JDK http server, no dependencies).
  *
- *   /            - the dashboard page
- *   /app.js      - the page's script
- *   /style.css   - the page's styles
- *   /api/status  - the current state as JSON (the page polls this every second)
+ *   /            the page          /app.js, /style.css  its assets
+ *   /api/status  live state as JSON, polled every second
  *
- * All data comes from the MonitorService; this class only answers requests
- * and never touches the core protocol. Every handler catches its own
- * exceptions and answers 500, so a dashboard failure can never crash or
- * stop the Coordinator.
+ * Every handler catches its own errors and answers 500, so a broken
+ * dashboard can never take the Coordinator down.
  */
 public final class DashboardServer {
 
-    /** The dashboard port; workers use a different one. */
     public static final int DASHBOARD_PORT = Constants.DASHBOARD_PORT;
 
     private final MonitorService monitor;
@@ -41,13 +35,9 @@ public final class DashboardServer {
     public void start() {
         try {
             server = HttpServer.create(new InetSocketAddress(DASHBOARD_PORT), 0);
-            // One context per route; the default context catches everything
-            // else. The HttpServer's own dispatch threads come from the
-            // platform default thread factory, which is fine because the
-            // handlers never block on the core protocol.
             server.createContext("/api/status", this::handleStatus);
             server.createContext("/", this::handleStatic);
-            server.setExecutor(null); // default: one cached thread per request
+            server.setExecutor(null); // one thread per request
             server.start();
             System.out.println("[dashboard] listening on http://0.0.0.0:" + DASHBOARD_PORT + "/");
         } catch (IOException e) {
@@ -58,9 +48,6 @@ public final class DashboardServer {
 
     public void stop() {
         if (server != null) {
-            // 0 => stop accepting new connections, finish the running ones
-            // immediately. Wrapped so a broken dashboard cannot block
-            // shutdown.
             try {
                 server.stop(0);
             } catch (Throwable t) {
@@ -70,7 +57,7 @@ public final class DashboardServer {
         }
     }
 
-    /** GET /api/status -> the JSON snapshot. */
+    /** GET /api/status — the JSON snapshot. */
     private void handleStatus(HttpExchange exchange) {
         try {
             if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
@@ -86,7 +73,6 @@ public final class DashboardServer {
                 out.write(body);
             }
         } catch (Throwable t) {
-            // A bad snapshot build must never take the server down.
             try {
                 sendText(exchange, 500, "internal error: " + t);
             } catch (IOException ignored) {
@@ -94,7 +80,7 @@ public final class DashboardServer {
         }
     }
 
-    /** /, /index.html, /app.js, /style.css -> static files. */
+    /** /, /index.html, /app.js, /style.css — the static files. */
     private void handleStatic(HttpExchange exchange) {
         try {
             if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
@@ -118,14 +104,12 @@ public final class DashboardServer {
                 return;
             }
             byte[] page = loadStatic(file);
+            if (page == null && file.equals("index.html")) {
+                page = fallbackPage().getBytes(StandardCharsets.UTF_8);
+            }
             if (page == null) {
-                page = (file.equals("index.html"))
-                        ? fallbackPage().getBytes(StandardCharsets.UTF_8)
-                        : null;
-                if (page == null) {
-                    sendText(exchange, 404, "not found");
-                    return;
-                }
+                sendText(exchange, 404, "not found");
+                return;
             }
             exchange.getResponseHeaders().set("Content-Type", contentType);
             exchange.sendResponseHeaders(200, page.length);

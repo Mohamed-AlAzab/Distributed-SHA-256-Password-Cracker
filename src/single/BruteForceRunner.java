@@ -14,14 +14,11 @@ import common.Constants;
 import common.Keyspace;
 
 /**
- * A single-process brute-force cracker. Reuses the exact same hashing
- * building blocks as the distributed Worker (Keyspace index<->candidate
- * conversion, odometer increment, SHA-256 via MessageDigest.isEqual),
- * so the single-process result is directly comparable to the cluster.
+ * Single-process brute-force cracker, using the same hashing building
+ * blocks as the worker, so it's directly comparable to the cluster.
  *
- * Modes:
- *   search  - brute-force [0, N^L) until the target is found or exhausted.
- *   bench   - a fixed 5,000,000-hash workload across K threads, no early stop.
+ *   search  - brute-force the keyspace until found or exhausted.
+ *   bench   - a fixed 5,000,000-hash workload, no early stop.
  */
 public final class BruteForceRunner {
 
@@ -38,10 +35,7 @@ public final class BruteForceRunner {
         this.length = length;
     }
 
-    /**
-     * Searches the whole keyspace [0, N^L) one index at a time, in order.
-     * @return the matching candidate, or null if none matched.
-     */
+    /** Brute-force the whole keyspace in order. */
     public String search() {
         long total = Keyspace.totalSpace(charset, length);
         MessageDigest digest = newDigest();
@@ -62,58 +56,51 @@ public final class BruteForceRunner {
     }
 
     /**
-     * The benchmark core: hash exactly [0, BENCHMARK_HASHES) candidates and
-     * never stop early, even if the target appears in there. The candidate
-     * stream is identical to search() — same first candidate, same odometer
-     * increments — so both modes exercise the same logic.
+     * Hash exactly [0, BENCHMARK_HASHES) candidates with the given number
+     * of threads, never stopping early.
      *
-     * @param threads the number of hash threads (1 = single thread)
      * @return the wall-clock duration of the whole run, in nanoseconds
      */
     public long benchmark(int threads) {
-        long n = BENCHMARK_HASHES;
         int nThreads = Math.max(1, threads);
+        ExecutorService pool = Executors.newFixedThreadPool(nThreads, r -> {
+            Thread t = new Thread(r, "bench-hash");
+            t.setDaemon(true);
+            return t;
+        });
+        return runSlices(nThreads, pool, BENCHMARK_HASHES); // pool shut down inside
+    }
 
-        ExecutorService pool = nThreads > 1
-                ? Executors.newFixedThreadPool(nThreads, r -> {
-                    Thread t = new Thread(r, "bench-hash");
-                    t.setDaemon(true);
-                    return t;
-                })
-                : null; // one thread: run on the caller
+    /** Split [0, n) into equal slices, run them, wait, return elapsed ns. */
+    private long runSlices(int nThreads, ExecutorService pool, long n) {
         List<Future<?>> futures = new ArrayList<>(nThreads);
-
-        long base = n / nThreads;
-        long rem = n % nThreads;
+        long base = n / nThreads, rem = n % nThreads;
 
         long startNs = System.nanoTime();
         for (int t = 0; t < nThreads; t++) {
             long s = t * base + Math.min(t, rem);
             long e = s + base + (t < rem ? 1 : 0);
             if (e <= s) continue;
-            if (pool == null) {
-                new Slice(s, e).run();
-            } else {
-                futures.add(pool.submit(new Slice(s, e)));
-            }
+            futures.add(pool.submit(new Slice(s, e)));
         }
-        for (Future<?> f : futures) {
-            try {
-                f.get();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                if (pool != null) pool.shutdownNow();
-                throw new RuntimeException("benchmark interrupted", e);
-            } catch (java.util.concurrent.ExecutionException e) {
-                if (pool != null) pool.shutdownNow();
-                throw new RuntimeException("benchmark task failed", e.getCause());
+        try {
+            for (Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (java.util.concurrent.ExecutionException e) {
+                    throw new RuntimeException("benchmark task failed", e.getCause());
+                }
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("benchmark interrupted", e);
+        } finally {
+            pool.shutdownNow();
         }
-        if (pool != null) pool.shutdownNow();
         return System.nanoTime() - startNs;
     }
 
-    /** Hashes one contiguous slice [start, end). One MessageDigest per task. */
+    /** Hash one slice [start, end). One MessageDigest per task. */
     private final class Slice implements Runnable {
         private final long start, end;
 
@@ -124,13 +111,11 @@ public final class BruteForceRunner {
 
         @Override
         public void run() {
-            // Same per-task digest rule as worker.HashTask: MessageDigest is
-            // not thread-safe, so every task keeps its own instance.
+            // One digest per task: MessageDigest is not thread-safe.
             MessageDigest digest = newDigest();
             String candidate = Keyspace.indexToString(start, charset, length);
             for (long i = start; i < end; i++) {
-                // Hash every candidate and ignore any match: the benchmark
-                // must finish the full fixed workload.
+                // Hash everything and ignore matches: full workload, no early stop.
                 digest.digest(candidate.getBytes(StandardCharsets.UTF_8));
                 if (i + 1 < end) {
                     candidate = Keyspace.odometerIncrement(candidate, charset);
@@ -147,7 +132,7 @@ public final class BruteForceRunner {
         }
     }
 
-    /** Prints the full comparison table. */
+    /** Run both modes and print the comparison table. */
     public void printReport(int cores) {
         long n = BENCHMARK_HASHES;
         System.out.println();
@@ -180,7 +165,7 @@ public final class BruteForceRunner {
         System.out.println();
     }
 
-    /** Runs the workload R times, returns the average duration in ns. */
+    /** Run the workload R times; return the average duration in ns. */
     private static long measure(int repetitions, Supplier<Long> run) {
         long sum = 0;
         for (int r = 0; r < repetitions; r++) {

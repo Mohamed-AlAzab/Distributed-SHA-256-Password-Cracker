@@ -7,18 +7,14 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 
 /**
- * Length-prefixed binary framing over plain TCP, JDK only.
+ * Our messages over TCP.
  *
- * Frame format: [4-byte big-endian payload length][1-byte message type][fields].
- *
- * The sender writes the length, the whole payload and one flush. The receiver
- * reads the length, rejects implausible values, reads exactly that many bytes,
- * and turns them back into a Message. Garbage on the wire becomes an
- * IOException with a clear message, never a crashed thread.
+ * Frame: [4-byte length][1-byte message type][fields].
+ * Bad bytes on the wire become an IOException, never a crashed thread.
  */
 public final class Protocol {
 
-    /** Reject any frame larger than this to catch garbage on the wire. */
+    /** Frames bigger than this can't be ours — garbage. */
     private static final int MAX_FRAME_SIZE = 1 << 20; // 1 MiB
 
     private Protocol() {}
@@ -37,12 +33,7 @@ public final class Protocol {
         out.flush();
     }
 
-    /**
-     * Read one frame from the stream.
-     *
-     * @throws IOException on EOF, truncated read, implausible length,
-     *                     unknown type, or malformed fields.
-     */
+    /** Read one frame; throws IOException on any problem with it. */
     public static Message read(DataInputStream in) throws IOException {
         int len = in.readInt();
         if (len < 0) throw new IOException("Negative frame length: " + len);
@@ -60,7 +51,7 @@ public final class Protocol {
         return parse(type, di);
     }
 
-    /** Fields for one known type; any count or type mismatch is an IOException. */
+    /** Read the fields of one message type, in the exact wire order. */
     private static Message parse(MessageType type, DataInputStream di) throws IOException {
         switch (type) {
             case REGISTER:

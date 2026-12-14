@@ -3,13 +3,13 @@ package coordinator;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * The four phases the coordinator goes through:
+ * The run's phases:
  *
  *   INITIALIZING → RUNNING → { FOUND_PENDING_BROADCAST → FINISHED_FOUND
  *                            | FINISHED_NOT_FOUND }
  *
- * Each jump is a compare-and-set, so a FOUND and a clean finish can never
- * both win. The found candidate is kept here for the ABORT and the logs.
+ * Every jump is a compare-and-set, so "found" and "finished, not found"
+ * can never both win.
  */
 public final class CoordinatorState {
 
@@ -53,10 +53,7 @@ public final class CoordinatorState {
         state.compareAndSet(State.INITIALIZING, State.RUNNING);
     }
 
-    /**
-     * Claim the FOUND result.
-     * @return true if this caller won; only one ever does.
-     */
+    /** Claim the win; only the first caller gets true. */
     public boolean claimFound(String candidate, String foundBy) {
         if (!state.compareAndSet(State.RUNNING, State.FOUND_PENDING_BROADCAST)) {
             return false;
@@ -70,11 +67,7 @@ public final class CoordinatorState {
         state.compareAndSet(State.FOUND_PENDING_BROADCAST, State.FINISHED_FOUND);
     }
 
-    /**
-     * Claim the clean-finish result.
-     * @return true if this caller won; mutually exclusive with
-     *         {@link #claimFound}.
-     */
+    /** Claim the clean finish; mutually exclusive with claimFound(). */
     public boolean claimFinishedNotFound() {
         return state.compareAndSet(State.RUNNING, State.FINISHED_NOT_FOUND);
     }

@@ -30,7 +30,7 @@ public final class NetworkServer {
         this.broadcaster = broadcaster;
     }
 
-    /** Blocks on the accept loop on the calling thread. */
+    /** Listen and accept on the calling thread. */
     public void startAndAccept() throws IOException {
         ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
@@ -53,7 +53,7 @@ public final class NetworkServer {
         }
     }
 
-    /** Sends the final FINISHED to anyone still connected. */
+    /** Send the final FINISHED to anyone still connected. */
     public void broadcastFinished(boolean found) {
         broadcaster.broadcast(Message.finished(found));
     }

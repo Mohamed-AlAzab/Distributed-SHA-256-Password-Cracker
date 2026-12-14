@@ -16,16 +16,15 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Ticks once a second and reads the coordinator's state (registry, chunks,
- * run state) to build the snapshot the dashboard shows: worker health,
- * hashrates, progress, and who disconnected recently. It only reads —
- * never changes the core state. Keeps 5 minutes of hashrate history for
- * the charts.
+ * Ticks once a second and takes a read-only snapshot of the coordinator
+ * (workers, rates, progress, recent disconnects) for the dashboard.
+ * Keeps 5 minutes of hashrate history for the charts.
  */
 public final class MonitorService {
 
+    /** Snapshot the dashboard gets, once a second. */
     public static final long PUBLISH_INTERVAL_MS = 1_000;
-    /** Heartbeat older than this => shown as "unhealthy" (the core closes at 10 s). */
+    /** No heartbeat for this long => shown unhealthy (the core closes at 10 s). */
     public static final long UNHEALTHY_AFTER_MS = 5_000;
     static final int HISTORY_SECONDS = 300;
     static final int DISCONNECT_LOG_SIZE = 20;
@@ -33,7 +32,7 @@ public final class MonitorService {
     /** One hashrate sample for a point in time. */
     public record Sample(long t, long v) {}
 
-    /** What we know about one worker; kept briefly after it leaves. */
+    /** One worker's data; kept for a while after it leaves. */
     public static final class WRecord {
         public String id;
         public String hostname;
@@ -58,11 +57,11 @@ public final class MonitorService {
     private final WorkerRegistry registry;
     private final ChunkManager chunks;
     private final CoordinatorState state;
-    /** The target digest, shown so the browser can verify the found password. */
+    /** Shown so the browser can verify a found password. */
     private final String targetHex;
 
     private final Map<String, WRecord> records = new ConcurrentHashMap<>();
-    private final List<Disconnected> disconnected = new ArrayList<>(); // head = newest, size <= 20
+    private final List<Disconnected> disconnected = new ArrayList<>(); // newest first, size <= 20
     private final ArrayDeque<Sample> aggregateHistory = new ArrayDeque<>();
     private int totalEverConnected = 0;
 
@@ -95,7 +94,7 @@ public final class MonitorService {
         try {
             long now = System.currentTimeMillis();
 
-            // Refresh each worker's record; pick up newcomers.
+            // Refresh the records of workers who are here.
             for (WorkerInfo info : registry.all()) {
                 WRecord r = records.computeIfAbsent(info.workerId, id -> {
                     totalEverConnected++;
@@ -108,8 +107,8 @@ public final class MonitorService {
                 r.measuredRate = info.measuredRate;
             }
 
-            // Anyone gone from the registry since last tick left — log them.
             synchronized (records) {
+                // Workers gone since last tick: drop them and log the exit.
                 for (String id : new ArrayList<>(records.keySet())) {
                     if (registry.get(id) == null) {
                         WRecord r = records.remove(id);

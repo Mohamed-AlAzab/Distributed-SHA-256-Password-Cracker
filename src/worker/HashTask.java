@@ -7,10 +7,9 @@ import java.security.NoSuchAlgorithmException;
 import common.Keyspace;
 
 /**
- * Hashes one slice of the keyspace. Each task keeps its own MessageDigest
- * (it is not thread-safe), walks the candidates by odometer increment, and
- * checks for cancellation every CHECKPOINT hashes so an ABORT lands quickly
- * even on a fully busy core.
+ * Hashes one slice of the keyspace. Keeps its own MessageDigest (not
+ * thread-safe), walks candidates by odometer increment, and checks for
+ * cancellation every CHECKPOINT hashes so an ABORT lands quickly.
  */
 public final class HashTask implements Runnable {
 
@@ -20,7 +19,7 @@ public final class HashTask implements Runnable {
     private final long end;     // exclusive
     private final String charset;
     private final int length;
-    private final byte[] target;         // the 32-byte digest to find
+    private final byte[] target;
     private final CancellationManager cancellation;
 
     public HashTask(long start, long end, String charset, int length,

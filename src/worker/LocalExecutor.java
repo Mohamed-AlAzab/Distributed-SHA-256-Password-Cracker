@@ -7,9 +7,9 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Hashes one chunk using a thread pool with one thread per core. The chunk
- * is split into contiguous sub-ranges, one task each. Whoever finds a match
- * wins the shared result; cancelling stops everyone at their next checkpoint.
+ * Hashes a chunk with a thread pool (one thread per core).
+ * The chunk is split into sub-ranges, one per task; whoever finds a
+ * match wins the shared result, and cancelling stops the rest.
  */
 public final class LocalExecutor {
 
@@ -31,10 +31,7 @@ public final class LocalExecutor {
         return threads;
     }
 
-    /**
-     * Hashes the chunk and blocks until it is done, found, or cancelled.
-     * @return the shared state (result, if found, and hashes counted).
-     */
+    /** Hash the chunk; blocks until it is done, found, or cancelled. */
     public CancellationManager execute(long start, long end,
                                        String charset, int length, byte[] target) {
         CancellationManager cancellation = new CancellationManager();
@@ -58,7 +55,7 @@ public final class LocalExecutor {
                 Thread.currentThread().interrupt();
                 break;
             } catch (java.util.concurrent.CancellationException ignored) {
-                // ABORT cancelled it; the others have been told to stop too.
+                // Cancelled by an ABORT.
             } catch (java.util.concurrent.ExecutionException e) {
                 System.err.println("[local] task failed: " + e.getCause());
                 cancel();

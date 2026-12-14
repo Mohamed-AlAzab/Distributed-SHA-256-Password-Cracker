@@ -7,19 +7,13 @@ import coordinator.dashboard.MonitorService;
 import java.io.IOException;
 
 /**
- * Wires all the parts together and runs until the run is over.
- * After the password is found the process stays up so the result can still
- * be read from the web dashboard; Ctrl+C ends it. When the keyspace runs
- * out with no match, it shuts itself down.
+ * Wires everything together and runs until the work is over.
+ * If the password is found, it stays up so the dashboard can show the
+ * result (Ctrl+C exits); if the keyspace runs out, it shuts down.
  */
 public final class CoordinatorMain {
 
-    /**
-     * Touches the search configuration (this is what triggers class
-     * initialization of Constants, if it has not happened yet) and turns a
-     * bad value into a clean error message + exit code 2 instead of a
-     * stack trace.
-     */
+    /** Fail with a clean message (and exit 2) on a bad configuration, instead of a stack trace. */
     private static void validateOrExit() {
         try {
             String problem = Constants.validateSearchConfig();
@@ -30,15 +24,13 @@ public final class CoordinatorMain {
                  | IllegalStateException
                  | ArithmeticException
                  | IllegalArgumentException e) {
-            // A value in Constants.java that fails during class
-            // initialization (bad target hex, empty/duplicate charset,
-            // negative length, keyspace overflow) lands here.
+            // A value in Constants.java that blows up during class init.
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             fail(describe(cause));
         }
     }
 
-    /** Turns a configuration failure into a message a human can act on. */
+    /** Turn the failure into a message a human can act on. */
     private static String describe(Throwable t) {
         if (t instanceof ArithmeticException) {
             return "the keyspace (N^L) does not fit in a 64-bit counter — "
@@ -55,6 +47,7 @@ public final class CoordinatorMain {
 
     static void main() {
         validateOrExit();
+        long startMs = System.currentTimeMillis();
 
         System.out.println("=== Distributed SHA-256 Cracker — COORDINATOR ===");
         System.out.println();
@@ -76,8 +69,7 @@ public final class CoordinatorMain {
         MonitorService monitorService = new MonitorService(registry, chunks, state, Constants.TARGET_HEX);
         DashboardServer dashboardServer = new DashboardServer(monitorService);
 
-        // A dashboard failure must never crash or stop the Coordinator:
-        // if its port is busy the Coordinator simply runs without it.
+        // The dashboard is optional: if its port is busy, just run without it.
         boolean dashboardUp = true;
         try {
             dashboardServer.start();
@@ -90,7 +82,6 @@ public final class CoordinatorMain {
         monitor.start();
         monitorService.start();
 
-        final long finishedAt = System.currentTimeMillis();
         Thread acceptThread = new Thread(() -> {
             try {
                 server.startAndAccept();
@@ -106,7 +97,7 @@ public final class CoordinatorMain {
         acceptThread.setDaemon(true);
         acceptThread.start();
 
-        // Wait here (printing progress) until the run is over.
+        // Print progress until the run is over.
         while (!state.isTerminal()) {
             try {
                 Thread.sleep(500);
@@ -116,16 +107,15 @@ public final class CoordinatorMain {
             }
             printStatusLine(registry, chunks);
         }
-        System.out.printf("[timing] took %d ms to reach terminal state%n",
-                System.currentTimeMillis() - finishedAt);
+        System.out.printf("[timing] run took %d ms%n",
+                System.currentTimeMillis() - startMs);
 
         if (state.current() == CoordinatorState.State.FINISHED_NOT_FOUND) {
             server.broadcastFinished(false);
         }
 
         if (state.current() == CoordinatorState.State.FINISHED_FOUND) {
-            // Sleep forever (Ctrl+C ends it) so the result stays visible
-            // in the web dashboard.
+            // Wait until Ctrl+C so the result stays on the dashboard.
             final String found = state.foundCandidate();
             System.out.println();
             System.out.println("=== PASSWORD FOUND: " + found
@@ -139,7 +129,6 @@ public final class CoordinatorMain {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            // Woken up — fall through to shut down.
         }
         shutdownQuietly(server, monitor, results, registry, state, chunks,
                 monitorService, dashboardServer);
