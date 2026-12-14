@@ -8,7 +8,6 @@ import java.io.IOException;
 
 /**
  * Wires all the parts together and runs until the run is over.
- *
  * After the password is found the process stays up so the result can still
  * be read from the web dashboard; Ctrl+C ends it. When the keyspace runs
  * out with no match, it shuts itself down.
@@ -54,11 +53,10 @@ public final class CoordinatorMain {
         System.exit(2);
     }
 
-    public static void main(String[] args) {
+    static void main() {
         validateOrExit();
 
         System.out.println("=== Distributed SHA-256 Cracker — COORDINATOR ===");
-
         System.out.println();
         System.out.println("[config] target=" + Constants.TARGET_HEX);
         System.out.println("[config] charset=" + Constants.CHARSET + " length=" + Constants.PASSWORD_LENGTH
@@ -151,7 +149,7 @@ public final class CoordinatorMain {
         long now = System.currentTimeMillis();
         StringBuilder sb = new StringBuilder();
         for (WorkerInfo w : registry.all()) {
-            if (sb.length() > 0) sb.append(", ");
+            if (!sb.isEmpty()) sb.append(", ");
             long ago = now - w.lastHeartbeatMs;
             sb.append(w.workerId).append(": rate=").append(w.measuredRate)
               .append(" hb=").append(ago).append("ms");

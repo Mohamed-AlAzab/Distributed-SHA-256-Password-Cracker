@@ -11,12 +11,13 @@ public final class Constants {
 
     // Crack target: the SHA-256 digest to find, as 64 hex characters.
     public static final String TARGET_HEX =
-            "dd77d2afa39ca78fa21f13d09673f1621bd5940ef8cef32166025dbe8457617b";
+            "fd5f56b40a79a385708428e7b32ab996a681080a166a2206e750eb4819186145";
+    public static final int PASSWORD_LENGTH = 5;
     public static final byte[] TARGET_BYTES = Keyspace.hexToBytes(TARGET_HEX);
 
     // The search space: all PASSWORD_LENGTH combinations of CHARSET.
     public static final String CHARSET = "abcdefghijklmnopqrstuvwxyz0123456789";
-    public static final int PASSWORD_LENGTH = 5;
+
     /** CHARSET.length() ^ PASSWORD_LENGTH. */
     public static final long TOTAL_SPACE = Keyspace.totalSpace(CHARSET, PASSWORD_LENGTH);
 
@@ -27,7 +28,7 @@ public final class Constants {
     // measured rate, clamped to [CHUNK_SIZE_MIN, CHUNK_SIZE_MAX].
     public static final int CHUNK_WINDOW_SEC = 10;
     public static final long CHUNK_SIZE_MIN = 1_000;
-    public static final long CHUNK_SIZE_MAX = 50_000_000L;
+    public static final long CHUNK_SIZE_MAX = 5_000_000L;
 
     // Timing. Keep HEARTBEAT_GRACE_MS comfortably above one
     // WORKER_HEARTBEAT_MS so a slow tick is not mistaken for a dead worker.
