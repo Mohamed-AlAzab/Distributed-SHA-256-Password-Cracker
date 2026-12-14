@@ -1,9 +1,9 @@
 # Task: Build a Flutter mobile app that acts as a WORKER in a Distributed SHA-256 Password Cracker
 
-You are building a **very simple** Flutter (Dart) mobile app. Its only job is to run as a
-**worker** in an existing distributed brute-force system. A separate **Coordinator**
-server (already built, written in Java) listens on a TCP port, splits a huge keyspace of
-candidate passwords into chunks, hands chunks to workers, and collects results.
+You are building a Flutter (Dart) mobile app. Its job is to run as a **worker** in an
+existing distributed brute-force system. A separate **Coordinator** server (already
+built, written in Java) listens on a TCP port, splits a huge keyspace of candidate
+passwords into chunks, hands chunks to workers, and collects results.
 
 Your mobile app connects to that coordinator over the network and behaves EXACTLY like a
 worker in the reference implementation described below. Do not invent your own protocol.
@@ -12,6 +12,24 @@ for word. If you get the byte layout wrong, the coordinator will reject you.
 
 Read the whole prompt before writing code. Accuracy of the binary protocol matters more
 than anything else.
+
+**Scoring model — read this first:**
+
+- **The MINIMUM that completes the mobile bonus is the simplest possible Flutter app
+  that actually works as a worker** — a Dart/Flutter clone of the Java worker (`src/worker/`).
+  "Works" means: it registers with the coordinator, receives chunks, hashes them with
+  the exact keyspace algorithm (§6), reports `CHUNK_DONE`, keeps heartbeating, and
+  reports `FOUND` when it hits the target. That is the acceptance test in §10. A bare
+  minimal UI is 100% acceptable at this level — the protocol and worker behavior are
+  what get graded, not the looks.
+- **The bar to go above "acceptable" / to overachieve is extra worker behavior and
+  extra features** (§11, "Stretch goals"). Anything beyond the minimum that makes this
+  app a *proper mobile worker*—surviving backgrounding, auto-reconnect, session
+  stats, chunk history—is rewarded, not penalized. The UI itself stays **simple**: a
+  clean, readable screen at the §8 level is the target; no fancy design work
+  (animations, charts, theming) is required or expected.
+- Never sacrifice protocol correctness to chase extra features. Minimum first, extras
+  on top. If you are short on time, stop after §10 passes.
 
 ---
 
@@ -326,7 +344,7 @@ note this limitation.
 
 ---
 
-## 8. UI requirements (keep it very simple)
+## 8. UI requirements (simple and acceptable — this is the required level)
 
 One screen is enough. Include:
 
@@ -344,7 +362,10 @@ One screen is enough. Include:
     "found by {workerId}".
   - A **Disconnect / Stop** button.
 - Use a `TextEditingController`/timer to refresh a small stats panel every second from the
-  worker's counters. No need for anything fancier.
+  worker's counters.
+- Keep it plain and functional: clear labels, readable text, an obvious connect/stop
+  button, an unmistakable found-password banner. Simple and acceptable looks are the
+  requirement — no fancy theming, animations, or charts are needed.
 
 ---
 
@@ -382,7 +403,62 @@ the 5-char default) report the matching password via FOUND and display it.
 
 ---
 
-## 11. Deliverables
+## 11. Stretch goals (OPTIONAL — the difference between "acceptable" and "excellent")
+
+Everything in §10 is the complete minimum. Do **not** start these until §10 passes.
+Each item below is optional and additive; pick as many as time allows. The goal is for
+the phone to behave like a *real, permanent member of the cluster* — a proper mobile
+worker, not just a demo. The UI stays at the simple §8 level; none of these are
+design work.
+
+### 11.1 Behave like the real Java worker in every situation
+
+- **Auto-reconnect:** if the socket drops or heartbeats stop arriving, back off
+  (0.5 s → 1 s → 2 s → … cap ~10 s) and run the full sequence again from
+  Step 1 (fresh socket → REGISTER → ACK). The coordinator treats every new socket as
+  a fresh registration, so this is safe. Show "Reconnecting…" in the UI while retrying.
+- **Survive backgrounding (Android):** acquire a **WakeLock** and run a
+  **foreground Service / foreground notification** (e.g. `flutter_foreground_task`
+  or `flutter_local_notifications` + `wakelock_plus`) so the OS does not kill the
+  hashing or drop the socket when the screen locks. For iOS, note the limitation in
+  the README instead.
+- **Keep heartbeats honest under throttle:** if the platform throttles the app,
+  prefer dropping hashes (slower rate → smaller future chunks, which the coordinator
+  handles naturally) over dropping heartbeats — a dead heartbeat loses the phone's
+  chunks and makes it look crashed.
+- **Mid-search behavior:** re-requesting work after losing a connection must not
+  corrupt progress — the coordinator reassigns anything in flight, so the phone
+  should just re-register and keep going, exactly like a Java worker that crashed
+  and was relaunched.
+- **Graceful STOP:** the Stop button cancels hashing, sends BYE, and closes the
+  socket cleanly — the coordinator should see a clean disconnect, not a reset.
+
+### 11.2 Extra features (nice-to-have, in this order of value)
+
+1. **Session stats:** total hashes this session, wall time, % of the chunk
+   currently completed, and a simple **ETA estimate** for the remaining keyspace
+   (totalSpace comes from the charset/length in REGISTER_ACK; your rate is known).
+2. **Chunk history:** a scrollable list of the phone's past chunks
+   (chunkId, range, hashes done, time taken) with live progress on the current one
+   (a progress bar inside the chunk card).
+3. **Config persistence:** remember the last host/port between launches
+   (`shared_preferences`).
+4. **Test-hash mode:** a "self-test" button that hashes a fixed candidate and shows
+   its SHA-256, so a student can verify their crypto path against the known default
+   target from §10 before connecting to a real coordinator.
+5. **Worker identity display:** show the assigned `workerId`, the target hash,
+   charset, and length right after registration (a "job details" card).
+6. **Battery/thermal awareness:** show a warning badge if the device is
+   throttling (rate dropping while the phone is hot/charging state changes);
+   optionally slow down to fewer isolates.
+
+Anything else is fair game as long as §3–§6 are untouched. The one rule holds for
+all extras: **the byte layout on the wire never changes** — all extras are
+local to the app.
+
+---
+
+## 12. Deliverables
 
 1. A runnable Flutter project (`flutter create sha_worker`), with the worker logic
    cleanly separated from UI:
@@ -391,13 +467,15 @@ the 5-char default) report the matching password via FOUND and display it.
    - `lib/keyspace.dart` — `indexToString`, `odometerIncrement`, hex→bytes.
    - `lib/worker.dart` — connection state machine, work loop, heartbeat, hashing
      (isolate(s)), result handling.
-   - `lib/main.dart` + a simple home screen widget (config + live status).
-2. `pubspec.yaml` adding `crypto` (and, if used, `wakelock` / `flutter_local_notifications`
-   / `flutter_foreground_task` for long background runs).
-3. A short `README.md`: how to build/install, how to connect to the coordinator, and the
+   - `lib/main.dart` + a home screen widget (config + live status, the plain §8 design).
+2. `pubspec.yaml` adding `crypto` (and, if used, `wakelock_plus` /
+   `flutter_local_notifications` / `flutter_foreground_task` / `shared_preferences`
+   for long background runs and the §11.2 extras).
+3. A short `README.md`: how to build/install, how to connect to the coordinator,
+   which stretch goals (§11) were implemented, and the
    known limitation about phone backgrounding.
 4. Ensure **all integers are big-endian**, **strings use the 2-byte-length-prefixed UTF‑8
    (writeUTF) format**, and **every message you send is prefixed with the 4-byte BE length**.
 
-Do not add extra features. Nail the protocol exactly, keep the UI minimal, and make one
-reliable worker.
+Nail the protocol exactly first — one reliable worker with the simple §8 UI that
+passes §10 is a complete bonus. Everything in §11 is how you go above "acceptable".
