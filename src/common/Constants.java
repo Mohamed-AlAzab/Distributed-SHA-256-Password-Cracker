@@ -8,9 +8,17 @@ public final class Constants {
     private Constants() {}
 
     // Crack target: the SHA-256 digest to find, as 64 hex characters.
-    public static final String TARGET_HEX =
-            "fd5f56b40a79a385708428e7b32ab996a681080a166a2206e750eb4819186145";
-    public static final int PASSWORD_LENGTH = 5;
+
+    // 99999 - 5
+    // public static final String TARGET_HEX = "fd5f56b40a79a385708428e7b32ab996a681080a166a2206e750eb4819186145";
+
+    // testt - 5
+    // public static final String TARGET_HEX = "822e54d37dd37d83776ed8aac05e4578e8b201d8f3fa366bdc60b75228bc835f";
+
+    // mero12 - 6
+    public static final String TARGET_HEX = "9e499c7946345c8c6f9db8163af3b6a6278a7f080826a7003c65eb4c7ca4968b";
+
+    public static final int PASSWORD_LENGTH = 6;
     public static final byte[] TARGET_BYTES = Keyspace.hexToBytes(TARGET_HEX);
 
     // The search space: all PASSWORD_LENGTH combinations of CHARSET.
