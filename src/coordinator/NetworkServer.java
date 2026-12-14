@@ -4,9 +4,11 @@ import common.Constants;
 import common.Message;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.UnknownHostException;
 
 /** Accepts worker connections; each one gets its own handler thread. */
 public final class NetworkServer {
@@ -37,6 +39,12 @@ public final class NetworkServer {
         ss.bind(new InetSocketAddress(Constants.WORKER_PORT));
         serverSocket = ss;
         System.out.println("[server] listening on port " + Constants.WORKER_PORT);
+        try {
+            System.out.println("[server] start a worker with: "
+                    + "java worker.WorkerMain " + InetAddress.getLocalHost().getHostAddress()
+                    + " " + Constants.WORKER_PORT);
+        } catch (UnknownHostException ignored) {
+        }
         while (running) {
             Socket socket = serverSocket.accept();
             if (!running) {
